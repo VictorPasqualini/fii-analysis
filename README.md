@@ -20,8 +20,8 @@ Per asset:
 - Payment status: up to date, skipped a month, late, or stopped paying
 - First payment month, and any change in the share count between two payments,
   shown as a `+32` / `-10` chip on the position
-- Optional average purchase price, which adds gain since purchase, total return
-  including income, and yield on cost
+- Estimated average purchase price, which adds gain since purchase, total return
+  including income, and yield on cost; it can be overridden by hand per asset
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio,
@@ -88,6 +88,11 @@ from this document alone. What the report derives instead:
 - **First payment.** An asset appearing for the first time usually means a recent buy,
   and an asset that stops paying may have been sold rather than have suspended payments.
 - **Net trade cash per month**, from the brokerage notes, in the monthly matrix.
+- **An average purchase price**, estimated from the two above: the opening position is
+  priced at the close of the month before the first payment, and every later increase at
+  the average close of the window it happened in. Sales leave the unit cost alone, as in
+  average-cost accounting. That estimate drives gain since purchase, total return with
+  income, and yield on cost, and can be overridden per asset in the expanded row.
 
 Exact per-ticker buy and sell dates require a different document — a brokerage note
 (*nota de corretagem*) or a B3 custody movement report. Both would be parsed by adding
@@ -97,8 +102,10 @@ a rule, as described above.
 
 - Share counts come from the payment lines themselves, so an asset only appears
   once it has paid something.
-- Purchase price is not part of a statement; it is the one number entered by hand,
-  and only affects the gain-since-purchase figures.
+- The purchase price is an estimate, not a fact: a position bought before the first
+  statement is priced at the close of that month, and a trade inside the period is priced
+  at the average close of a two-month window, not at the price actually paid, which the
+  document does not carry. Fees are not included either.
 - Trades are aggregated per brokerage note, so buys and sells are bounded to a month
   window rather than dated, and are not attributed to a ticker.
 - Quotes come from a public endpoint with no contract behind it. A ticker it does

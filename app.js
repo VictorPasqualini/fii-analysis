@@ -240,6 +240,44 @@ function closeAt(closes, month) {
   return earlier.length ? closes[earlier[earlier.length - 1]] : null;
 }
 
+/*
+ * The statement never prices a trade, but a change in the share count dates one to the
+ * window between two payments, and the monthly closes price that window. The opening
+ * position is priced at the close before the first payment, which is the best the data
+ * allows: whatever was bought earlier is not in the document. Sales leave the unit cost
+ * alone, as in average-cost accounting.
+ */
+function estimateBasis(history, closes) {
+  const opening = history[0];
+  const openingClose = closeAt(closes, shiftMonth(opening.month, -1)) ?? opening.close;
+  if (!opening.shares || openingClose == null) return null;
+
+  let shares = opening.shares;
+  let spent = shares * openingClose;
+  let priced = true;
+
+  for (const month of history) {
+    if (!month.sharesChange) continue;
+    const unit = spent / shares;
+
+    if (month.sharesChange < 0) {
+      shares += month.sharesChange;
+      spent = unit * shares;
+      continue;
+    }
+
+    const window = [closeAt(closes, shiftMonth(month.month, -1)), month.close].filter((c) => c != null);
+    if (!window.length) {
+      priced = false;
+      continue;
+    }
+    spent += month.sharesChange * (window.reduce((a, b) => a + b, 0) / window.length);
+    shares += month.sharesChange;
+  }
+
+  return shares > 0 ? { price: spent / shares, priced } : null;
+}
+
 function buildAsset(ticker, own, current) {
   const quote = quotes.data[ticker] || {};
   const closes = quote.closes || {};
@@ -289,7 +327,8 @@ function buildAsset(ticker, own, current) {
     ? perShareValues.reduce((sum, m) => sum + m.perShare, 0) / perShareValues.length
     : null;
 
-  const cost = costs[ticker] ?? null;
+  const estimate = estimateBasis(history, closes);
+  const cost = costs[ticker] ?? estimate?.price ?? null;
   const startClose = closeAt(closes, first);
   const position = price && last.shares ? price * last.shares : null;
 
@@ -317,6 +356,9 @@ function buildAsset(ticker, own, current) {
     state: gap >= 3 ? 'stop' : gap === 2 ? 'late' : skipped ? 'miss' : 'ok',
     priceChange: price && startClose ? (price / startClose - 1) * 100 : null,
     cost,
+    costEstimate: estimate?.price ?? null,
+    costEstimated: costs[ticker] == null && estimate != null,
+    costPartial: estimate ? !estimate.priced : false,
     costChange: price && cost ? (price / cost - 1) * 100 : null,
     yieldOnCost: avgPerShare && cost ? (avgPerShare / cost) * 100 : null,
     gain: price && cost && last.shares ? (price - cost) * last.shares : null,
@@ -431,10 +473,14 @@ function renderSummary(assets, months, current) {
     ['Yield do mês', position ? percent((inMonth / position) * 100) : dash,
       position ? `posição ${money(position)}` : 'sem cotação'],
     ['Valorização', start ? signed((position / start - 1) * 100) : dash, `desde ${monthLabel(months[0])}`],
-    invested
-      ? ['Ganho vs. custo', signed((position / invested - 1) * 100), `${money(position - invested + total)} com proventos`]
-      : ['Alertas', String(alerts), alerts ? 'sem pagamento no mês' : 'todos em dia'],
+    ['Alertas', String(alerts), alerts ? 'sem pagamento no mês' : 'todos em dia'],
   ];
+
+  if (invested) {
+    const estimated = !assets.some((a) => a.cost && !a.costEstimated);
+    cells.push(['Ganho sobre custo', signed((position / invested - 1) * 100),
+      `${money(position - invested + total)} com proventos${estimated ? ' · custo estimado' : ''}`]);
+  }
 
   $('#summary').innerHTML = cells
     .map(([term, value, note]) => `<div><dt>${term}</dt><dd>${value}<span>${note}</span></dd></div>`)
@@ -458,9 +504,15 @@ function renderDetail(asset) {
     ...asset.moves.map((m) => `Posição <b>${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)} cotas</b> entre ${monthLabel(shiftMonth(m.month, -1))} e ${monthLabel(m.month)}`),
   ].filter(Boolean);
 
+  const how = asset.moves.length
+    ? 'Posição inicial pela cotação anterior ao primeiro pagamento; cada compra pela cotação da janela em que as cotas mudaram'
+    : `Cotação de ${monthLabel(shiftMonth(asset.firstMonth, -1))}: a posição não mudou no período, e compras anteriores ao extrato não constam nele`;
+  const mark = asset.costEstimated
+    ? ` <span class="est" title="${how}${asset.costPartial ? ' · parte das compras ficou sem cotação' : ''}">estimado</span>`
+    : '';
   const costFacts = asset.cost
     ? [
-      `Compra <b>${money(asset.cost)}</b> ${signed(asset.costChange)}`,
+      `Preço médio <b>${money(asset.cost)}</b>${mark} ${signed(asset.costChange)}`,
       asset.gain != null ? `Ganho <b>${money(asset.gain)}</b> · com proventos <b>${money(asset.gain + asset.total)}</b>` : null,
       asset.yieldOnCost ? `Yield sobre custo <b>${percent(asset.yieldOnCost * 12)}</b> ao ano` : null,
     ].filter(Boolean)
@@ -487,10 +539,10 @@ function renderDetail(asset) {
         <div class="detail__box">
           <div class="detail__head">${facts.map((f) => `<span>${f}</span>`).join('')}</div>
           <div class="detail__head">
-            <label>Preço médio de compra
+            <label>Ajustar preço médio
               <input class="cost" type="number" min="0" step="0.01" inputmode="decimal"
-                value="${asset.cost ?? ''}" placeholder="—" data-cost="${asset.ticker}"
-                aria-label="Preço médio de compra de ${asset.ticker}">
+                value="${costs[asset.ticker] ?? ''}" placeholder="${asset.costEstimate ? plain(asset.costEstimate) : '—'}"
+                data-cost="${asset.ticker}" aria-label="Preço médio de compra de ${asset.ticker}">
             </label>
             ${costFacts.map((f) => `<span>${f}</span>`).join('')}
           </div>

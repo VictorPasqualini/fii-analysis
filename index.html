@@ -70,8 +70,9 @@
     <footer class="foot">
       <p>
         Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
-        cada mês usa o fechamento daquele mês. Preço médio de compra não consta no
-        extrato: informe na linha expandida para ver o ganho desde a compra.
+        cada mês usa o fechamento daquele mês. O extrato não traz preço de compra: o preço
+        médio é estimado pela cotação da janela em que a quantidade de cotas mudou, e pode
+        ser ajustado na linha expandida.
       </p>
       <details>
         <summary id="sources">Extratos</summary>
