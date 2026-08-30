@@ -1,0 +1,18 @@
+# Broker statements and any raw personal data
+pdfs/
+*.pdf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node / Python leftovers
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+
+# local server log
+.server.log

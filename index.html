@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proventos</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="bar__id">
+    <span class="bar__title">Proventos</span>
+    <span class="bar__meta" id="period"></span>
+  </div>
+  <div class="bar__tools">
+    <span class="hint" id="status" role="status" aria-live="polite"></span>
+    <label class="button">
+      <input type="file" id="file" accept="application/pdf" multiple>
+      Adicionar extrato
+    </label>
+    <button type="button" class="button button--ghost" id="reset">Limpar</button>
+  </div>
+</header>
+
+<main class="page">
+  <section class="blank" id="blank" hidden>
+    <h1>Nenhum extrato carregado</h1>
+    <p>
+      Coloque os PDFs em <code>pdfs/</code> e recarregue a página, ou arraste os
+      arquivos para cá. A leitura acontece no próprio navegador.
+    </p>
+  </section>
+
+  <section id="report" hidden>
+    <dl class="summary" id="summary"></dl>
+
+    <div class="controls">
+      <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
+        <button type="button" data-kind="fii" class="is-on">FIIs</button>
+        <button type="button" data-kind="acao">Ações</button>
+        <button type="button" data-kind="all">Tudo</button>
+      </div>
+      <input type="search" id="query" placeholder="Ticker" aria-label="Filtrar por ticker" spellcheck="false">
+      <label class="field">
+        Ordenar
+        <select id="sort">
+          <option value="total">Recebido</option>
+          <option value="dy">DY do mês</option>
+          <option value="dyAvg">DY médio</option>
+          <option value="status">Situação</option>
+          <option value="ticker">Ticker</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="sheet">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Ticker</th>
+            <th scope="col">Histórico</th>
+            <th scope="col" class="n">Cotas</th>
+            <th scope="col" class="n">Preço</th>
+            <th scope="col" class="n">R$/cota</th>
+            <th scope="col" class="n">DY mês</th>
+            <th scope="col" class="n">DY médio</th>
+            <th scope="col" class="n">Recebido</th>
+            <th scope="col" class="n">Meses</th>
+            <th scope="col">Último</th>
+            <th scope="col">Situação</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <footer class="foot">
+      <p>
+        Extratos não trazem cotação. Preencha <b>Preço</b> para calcular o yield;
+        o valor fica salvo neste navegador.
+      </p>
+      <details>
+        <summary id="sources">Extratos</summary>
+        <ul id="sourceList"></ul>
+      </details>
+    </footer>
+  </section>
+</main>
+
+<div class="drop" id="drop" hidden><span>Solte os PDFs</span></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
