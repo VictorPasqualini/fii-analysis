@@ -1,11 +1,18 @@
 /*
  * Reads brokerage statements (PDF) in the browser and reports income per ticker.
- * No upload, no backend: pdf.js runs locally and results live in localStorage.
+ * Statements are parsed locally with pdf.js; prices come from the quote proxy in
+ * serve.py. Nothing but the ticker list ever leaves the machine.
  */
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
-const STORE = { entries: 'proventos.entries', prices: 'proventos.prices', sources: 'proventos.sources' };
+const STORE = {
+  entries: 'proventos.entries',
+  costs: 'proventos.costs',
+  sources: 'proventos.sources',
+  quotes: 'proventos.quotes',
+};
+const QUOTE_TTL = 30 * 60 * 1000;
 
 const read = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -13,9 +20,10 @@ const read = (key, fallback) => {
 const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
 
 let entries = read(STORE.entries, []);
-let prices = read(STORE.prices, {});
+let costs = read(STORE.costs, {});
 let sources = read(STORE.sources, []);
-const ui = { kind: 'fii', query: '', sort: 'total', expanded: new Set() };
+let quotes = read(STORE.quotes, { at: 0, data: {} });
+const ui = { view: 'asset', kind: 'fii', query: '', sort: 'total', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
 
@@ -128,6 +136,7 @@ async function ingestFiles(files) {
   }
   render();
   say(added ? `${added} lançamentos adicionados` : 'Nenhum lançamento novo', 4000);
+  loadQuotes();
 }
 
 /* Statements dropped in pdfs/ are picked up on load through the directory index. */
@@ -156,6 +165,30 @@ async function ingestFolder() {
   if (added) { render(); say(`${added} lançamentos adicionados`, 4000); }
 }
 
+/* -------------------------------------------------- quotes */
+
+async function loadQuotes(force) {
+  const tickers = [...new Set(entries.map((e) => e.ticker))];
+  if (!tickers.length) return;
+
+  const stale = Date.now() - quotes.at > QUOTE_TTL;
+  const missing = tickers.filter((t) => !quotes.data[t]);
+  if (!force && !stale && !missing.length) return;
+
+  say('Buscando cotações…');
+  try {
+    const response = await fetch(`api/quotes?tickers=${tickers.join(',')}`);
+    if (!response.ok) throw new Error(String(response.status));
+    quotes = { at: Date.now(), data: { ...quotes.data, ...(await response.json()) } };
+    write(STORE.quotes, quotes);
+    render();
+    const failed = tickers.filter((t) => !quotes.data[t]?.price).length;
+    say(failed ? `Cotações atualizadas · ${failed} sem cotação` : 'Cotações atualizadas', 4000);
+  } catch {
+    say('Cotações indisponíveis — inicie com python serve.py', 8000);
+  }
+}
+
 /* -------------------------------------------------- model */
 
 const monthOf = (date) => date.slice(0, 7);
@@ -164,85 +197,151 @@ const monthsBetween = (a, b) => {
   const [by, bm] = b.split('-').map(Number);
   return (ay - by) * 12 + (am - bm);
 };
+const shiftMonth = (month, step) => {
+  const [year, index] = month.split('-').map(Number);
+  const date = new Date(Date.UTC(year, index - 1 + step, 1));
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+const monthRange = (from, to) => {
+  const months = [];
+  for (let m = from; monthsBetween(to, m) >= 0; m = shiftMonth(m, 1)) months.push(m);
+  return months;
+};
+
+/* Monthly closes are sparse before the first trade; fall back to the newest earlier month. */
+function closeAt(closes, month) {
+  if (closes[month] != null) return closes[month];
+  const earlier = Object.keys(closes).filter((m) => m <= month).sort();
+  return earlier.length ? closes[earlier[earlier.length - 1]] : null;
+}
+
+function buildAsset(ticker, own, current) {
+  const quote = quotes.data[ticker] || {};
+  const closes = quote.closes || {};
+  const price = quote.price ?? null;
+
+  const paid = new Map();
+  for (const entry of own) {
+    const month = monthOf(entry.date);
+    const bucket = paid.get(month) ?? { month, value: 0, shares: null };
+    bucket.value += entry.value;
+    if (entry.shares != null) bucket.shares = Math.max(bucket.shares ?? 0, entry.shares);
+    paid.set(month, bucket);
+  }
+
+  const first = [...paid.keys()].sort()[0];
+  const history = monthRange(first, current).map((month) => paid.get(month) ?? { month, value: 0, shares: null, skipped: true });
+
+  /* Some lines omit the share count; carry the nearest known position. */
+  let carried = null;
+  for (const month of history) {
+    if (month.shares == null) month.shares = carried;
+    else carried = month.shares;
+  }
+  for (let i = history.length - 2; i >= 0; i--) {
+    if (history[i].shares == null) history[i].shares = history[i + 1].shares;
+  }
+  history.forEach((month, i) => {
+    month.perShare = month.shares && !month.skipped ? month.value / month.shares : null;
+    month.close = closeAt(closes, month.month);
+    month.yield = month.perShare && month.close ? (month.perShare / month.close) * 100 : null;
+    const previous = history[i - 1];
+    month.change = previous && previous.value ? (month.value / previous.value - 1) * 100 : null;
+  });
+
+  const payments = history.filter((m) => !m.skipped);
+  const last = payments[payments.length - 1];
+  const skipped = history.filter((m) => m.skipped && m.month < last.month).length;
+  const gap = monthsBetween(current, last.month);
+  const total = payments.reduce((sum, m) => sum + m.value, 0);
+  const perShareValues = payments.filter((m) => m.perShare != null);
+  const avgPerShare = perShareValues.length
+    ? perShareValues.reduce((sum, m) => sum + m.perShare, 0) / perShareValues.length
+    : null;
+
+  const cost = costs[ticker] ?? null;
+  const startClose = closeAt(closes, first);
+  const position = price && last.shares ? price * last.shares : null;
+
+  return {
+    ticker,
+    history,
+    class: /11$/.test(ticker) ? 'fii' : 'acao',
+    price,
+    close: last.close,
+    shares: last.shares,
+    position,
+    total,
+    average: total / payments.length,
+    perShare: last.perShare,
+    avgPerShare,
+    yield: last.yield,
+    avgYield: avgPerShare && price ? (avgPerShare / price) * 100 : null,
+    change: last.change,
+    paidMonths: payments.length,
+    firstMonth: first,
+    lastMonth: last.month,
+    skipped,
+    gap,
+    state: gap >= 3 ? 'stop' : gap === 2 ? 'late' : skipped ? 'miss' : 'ok',
+    priceChange: price && startClose ? (price / startClose - 1) * 100 : null,
+    cost,
+    costChange: price && cost ? (price / cost - 1) * 100 : null,
+    yieldOnCost: avgPerShare && cost ? (avgPerShare / cost) * 100 : null,
+    gain: price && cost && last.shares ? (price - cost) * last.shares : null,
+  };
+}
 
 function summarise() {
   const months = [...new Set(entries.map((e) => monthOf(e.date)))].sort();
   const current = months[months.length - 1];
-
   const grouped = new Map();
   for (const entry of entries) {
     if (!grouped.has(entry.ticker)) grouped.set(entry.ticker, []);
     grouped.get(entry.ticker).push(entry);
   }
-
-  const assets = [...grouped].map(([ticker, own]) => {
-    const byMonth = new Map();
-    for (const entry of own) {
-      const month = monthOf(entry.date);
-      const bucket = byMonth.get(month) ?? { month, value: 0, shares: null };
-      bucket.value += entry.value;
-      if (entry.shares != null) bucket.shares = Math.max(bucket.shares ?? 0, entry.shares);
-      byMonth.set(month, bucket);
-    }
-
-    const history = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month));
-    /* Some lines omit the share count; carry the nearest known position. */
-    let carried = null;
-    for (const month of history) {
-      if (month.shares == null) month.shares = carried;
-      else carried = month.shares;
-    }
-    for (let i = history.length - 2; i >= 0; i--) {
-      if (history[i].shares == null) history[i].shares = history[i + 1].shares;
-    }
-    history.forEach((m) => { m.perShare = m.shares ? m.value / m.shares : null; });
-
-    const price = prices[ticker] ?? null;
-    const paid = history.filter((m) => m.perShare != null);
-    const avgPerShare = paid.length ? paid.reduce((sum, m) => sum + m.perShare, 0) / paid.length : null;
-    const last = history[history.length - 1];
-    const gap = monthsBetween(current, last.month);
-    history.forEach((m) => { m.yield = price && m.perShare ? (m.perShare / price) * 100 : null; });
-
-    return {
-      ticker,
-      history,
-      price,
-      class: /11$/.test(ticker) ? 'fii' : 'acao',
-      shares: last.shares,
-      total: history.reduce((sum, m) => sum + m.value, 0),
-      average: history.reduce((sum, m) => sum + m.value, 0) / history.length,
-      perShare: last.perShare,
-      avgPerShare,
-      yield: last.yield,
-      avgYield: price && avgPerShare ? (avgPerShare / price) * 100 : null,
-      paidMonths: history.length,
-      lastMonth: last.month,
-      state: gap <= 1 ? 'ok' : gap === 2 ? 'late' : 'stop',
-      gap,
-    };
-  });
-
-  return { assets, months, current };
+  return {
+    months: monthRange(months[0], current),
+    current,
+    assets: [...grouped].map(([ticker, own]) => buildAsset(ticker, own, current)),
+  };
 }
 
 /* -------------------------------------------------- formatting */
 
 const MONTH_NAMES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 const money = (v) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const plain = (v) => v.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const perShare = (v) => v.toLocaleString('pt-BR', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
 const percent = (v) => `${v.toFixed(2).replace('.', ',')}%`;
 const monthLabel = (m) => `${MONTH_NAMES[Number(m.slice(5, 7)) - 1]}/${m.slice(2, 4)}`;
 const dash = '<span class="void">—</span>';
 const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-const STATE_LABEL = { ok: 'Em dia', late: 'Atrasado', stop: 'Interrompido' };
-const STATE_CLASS = { ok: 'mark--ok', late: 'mark--late', stop: 'mark--stop' };
+function signed(value, digits = 1) {
+  if (value == null) return dash;
+  const tone = value > 0.05 ? 'up' : value < -0.05 ? 'down' : 'flat';
+  const sign = value > 0.05 ? '+' : value < -0.05 ? '−' : '';
+  return `<span class="delta delta--${tone}">${sign}${Math.abs(value).toFixed(digits).replace('.', ',')}%</span>`;
+}
+
+const STATE_LABEL = { ok: 'Em dia', miss: 'Falhou', late: 'Atrasado', stop: 'Interrompido' };
+const STATE_CLASS = { ok: 'mark--ok', miss: 'mark--miss', late: 'mark--late', stop: 'mark--stop' };
+
+function stateCell(asset) {
+  const detail = asset.state === 'miss' ? ` ${asset.skipped}×`
+    : asset.state === 'ok' ? ''
+      : ` ${asset.gap} ${asset.gap > 1 ? 'meses' : 'mês'}`;
+  return `<span class="mark ${STATE_CLASS[asset.state]}">${STATE_LABEL[asset.state]}${detail}</span>`;
+}
 
 function sparkline(history) {
   const peak = Math.max(...history.map((m) => m.value));
   const bars = history
     .map((m, i) => {
+      if (m.skipped) {
+        return `<rect class="spark__gap" x="${i * 6}" y="0" width="4" height="16" rx="1"><title>${monthLabel(m.month)}: sem pagamento</title></rect>`;
+      }
       const height = Math.max(2, Math.round((m.value / peak) * 16));
       return `<rect x="${i * 6}" y="${16 - height}" width="4" height="${height}" rx="1"><title>${monthLabel(m.month)}: ${money(m.value)}</title></rect>`;
     })
@@ -265,26 +364,37 @@ const SORTERS = {
   total: (a, b) => b.total - a.total,
   dy: (a, b) => (b.yield ?? -1) - (a.yield ?? -1),
   dyAvg: (a, b) => (b.avgYield ?? -1) - (a.avgYield ?? -1),
-  status: (a, b) => b.gap - a.gap || b.total - a.total,
+  change: (a, b) => (b.priceChange ?? -Infinity) - (a.priceChange ?? -Infinity),
+  status: (a, b) => b.gap - a.gap || b.skipped - a.skipped || b.total - a.total,
   ticker: (a, b) => a.ticker.localeCompare(b.ticker),
 };
 
 function renderSummary(assets, months, current) {
-  const total = assets.reduce((sum, a) => sum + a.total, 0);
-  const inMonth = assets.reduce((sum, a) => sum + (a.history.find((m) => m.month === current)?.value ?? 0), 0);
+  const previous = shiftMonth(current, -1);
+  const sum = (month) => assets.reduce((t, a) => t + (a.history.find((m) => m.month === month)?.value ?? 0), 0);
+
+  const total = assets.reduce((t, a) => t + a.total, 0);
+  const inMonth = sum(current);
+  const inPrevious = sum(previous);
   const average = total / months.length;
-  const position = assets.reduce((sum, a) => sum + (a.price && a.shares ? a.price * a.shares : 0), 0);
+  const position = assets.reduce((t, a) => t + (a.position ?? 0), 0);
+  const start = assets.reduce((t, a) => {
+    const close = a.history[0].close;
+    return t + (close && a.shares ? close * a.shares : 0);
+  }, 0);
+  const invested = assets.reduce((t, a) => t + (a.cost && a.shares ? a.cost * a.shares : 0), 0);
   const alerts = assets.filter((a) => a.state !== 'ok').length;
-  const drift = average ? ((inMonth / average) - 1) * 100 : 0;
 
   const cells = [
-    ['Recebido', money(total), `${months.length} ${months.length > 1 ? 'meses' : 'mês'}`],
-    ['Média mensal', money(average), `${assets.length} ativos`],
-    [monthLabel(current), money(inMonth), `${drift >= 0 ? '+' : '−'}${Math.abs(drift).toFixed(1).replace('.', ',')}% vs. média`],
-    ['Yield do mês', position ? percent((inMonth / position) * 100) : '—',
-      position ? `posição ${money(position)}` : 'informe os preços'],
-    ['Yield ao ano', position ? percent(((average * 12) / position) * 100) : '—', 'sobre a média'],
-    ['Alertas', String(alerts), alerts ? 'sem pagamento recente' : 'todos em dia'],
+    ['Recebido', money(total), `${months.length} ${months.length > 1 ? 'meses' : 'mês'} · ${assets.length} ativos`],
+    ['Média mensal', money(average), `mediana ${money(median(months.map(sum)))}`],
+    [monthLabel(current), money(inMonth), `${signed(inPrevious ? (inMonth / inPrevious - 1) * 100 : null)} vs. ${monthLabel(previous)}`],
+    ['Yield do mês', position ? percent((inMonth / position) * 100) : dash,
+      position ? `posição ${money(position)}` : 'sem cotação'],
+    ['Valorização', start ? signed((position / start - 1) * 100) : dash, `desde ${monthLabel(months[0])}`],
+    invested
+      ? ['Ganho vs. custo', signed((position / invested - 1) * 100), `${money(position - invested + total)} com proventos`]
+      : ['Alertas', String(alerts), alerts ? 'sem pagamento no mês' : 'todos em dia'],
   ];
 
   $('#summary').innerHTML = cells
@@ -292,34 +402,57 @@ function renderSummary(assets, months, current) {
     .join('');
 }
 
+function median(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
 function renderDetail(asset) {
-  const position = asset.price && asset.shares ? asset.price * asset.shares : null;
   const facts = [
-    `Posição <b>${asset.shares ?? '—'} cotas</b>${position ? ` · <b>${money(position)}</b>` : ''}`,
+    `Posição <b>${asset.shares ?? '—'} cotas</b>${asset.position ? ` · <b>${money(asset.position)}</b>` : ''}`,
+    asset.price ? `Cotação <b>${money(asset.price)}</b> ${signed(asset.priceChange)} desde ${monthLabel(asset.firstMonth)}` : null,
     `Média mensal <b>${money(asset.average)}</b>`,
     asset.avgYield ? `Yield ao ano <b>${percent(asset.avgYield * 12)}</b>` : null,
-    position ? `Retorno da posição em <b>${Math.round(position / asset.average)} meses</b>` : null,
-    `Último pagamento <b>${monthLabel(asset.lastMonth)}</b>`,
+    asset.position ? `Retorno da posição em <b>${Math.round(asset.position / asset.average)} meses</b>` : null,
   ].filter(Boolean);
+
+  const costFacts = asset.cost
+    ? [
+      `Compra <b>${money(asset.cost)}</b> ${signed(asset.costChange)}`,
+      asset.gain != null ? `Ganho <b>${money(asset.gain)}</b> · com proventos <b>${money(asset.gain + asset.total)}</b>` : null,
+      asset.yieldOnCost ? `Yield sobre custo <b>${percent(asset.yieldOnCost * 12)}</b> ao ano` : null,
+    ].filter(Boolean)
+    : [];
 
   const rows = asset.history
     .slice()
     .reverse()
     .map((m) => `
-      <tr>
+      <tr${m.skipped ? ' class="miss"' : ''}>
         <td>${monthLabel(m.month)}</td>
-        <td class="n">${money(m.value)}</td>
+        <td class="n">${m.skipped ? '<span class="void">não pagou</span>' : money(m.value)}</td>
         <td class="n">${m.shares ?? '—'}</td>
         <td class="n">${m.perShare != null ? `R$ ${perShare(m.perShare)}` : dash}</td>
+        <td class="n">${m.close != null ? money(m.close) : dash}</td>
         <td class="n">${m.yield != null ? percent(m.yield) : dash}</td>
+        <td class="n">${m.skipped ? dash : signed(m.change)}</td>
       </tr>`)
     .join('');
 
   return `
     <tr class="detail">
-      <td colspan="11">
+      <td colspan="12">
         <div class="detail__box">
           <div class="detail__head">${facts.map((f) => `<span>${f}</span>`).join('')}</div>
+          <div class="detail__head">
+            <label>Preço médio de compra
+              <input class="cost" type="number" min="0" step="0.01" inputmode="decimal"
+                value="${asset.cost ?? ''}" placeholder="—" data-cost="${asset.ticker}"
+                aria-label="Preço médio de compra de ${asset.ticker}">
+            </label>
+            ${costFacts.map((f) => `<span>${f}</span>`).join('')}
+          </div>
           <table>
             <thead>
               <tr>
@@ -327,7 +460,9 @@ function renderDetail(asset) {
                 <th scope="col" class="n">Recebido</th>
                 <th scope="col" class="n">Cotas</th>
                 <th scope="col" class="n">Por cota</th>
+                <th scope="col" class="n">Cotação</th>
                 <th scope="col" class="n">Yield</th>
+                <th scope="col" class="n">vs. anterior</th>
               </tr>
             </thead>
             <tbody>${rows}</tbody>
@@ -337,7 +472,23 @@ function renderDetail(asset) {
     </tr>`;
 }
 
-function renderRows(assets) {
+function renderAssets(assets) {
+  $('#head').innerHTML = `
+    <tr>
+      <th scope="col">Ticker</th>
+      <th scope="col">Histórico</th>
+      <th scope="col" class="n">Cotas</th>
+      <th scope="col" class="n">Cotação</th>
+      <th scope="col" class="n">Valorização</th>
+      <th scope="col" class="n">R$/cota</th>
+      <th scope="col" class="n">DY mês</th>
+      <th scope="col" class="n">DY médio</th>
+      <th scope="col" class="n">vs. mês ant.</th>
+      <th scope="col" class="n">Recebido</th>
+      <th scope="col" class="n">Meses</th>
+      <th scope="col">Situação</th>
+    </tr>`;
+
   $('#rows').innerHTML = assets
     .map((a) => {
       const open = ui.expanded.has(a.ticker);
@@ -346,19 +497,73 @@ function renderRows(assets) {
           <td class="ticker">${a.ticker}</td>
           <td>${sparkline(a.history)}</td>
           <td class="n">${a.shares ?? dash}</td>
-          <td class="n"><input class="price" type="number" min="0" step="0.01" inputmode="decimal"
-              aria-label="Preço de ${a.ticker}" value="${a.price ?? ''}" data-price="${a.ticker}"></td>
+          <td class="n">${a.price != null ? money(a.price) : dash}</td>
+          <td class="n">${signed(a.priceChange)}</td>
           <td class="n">${a.perShare != null ? `R$ ${perShare(a.perShare)}` : dash}</td>
           <td class="n">${a.yield != null ? percent(a.yield) : dash}</td>
           <td class="n">${a.avgYield != null ? percent(a.avgYield) : dash}</td>
+          <td class="n">${signed(a.change)}</td>
           <td class="n">${money(a.total)}</td>
           <td class="n">${a.paidMonths}</td>
-          <td>${monthLabel(a.lastMonth)}</td>
-          <td><span class="mark ${STATE_CLASS[a.state]}">${STATE_LABEL[a.state]}</span></td>
+          <td>${stateCell(a)}</td>
         </tr>`;
       return open ? row + renderDetail(a) : row;
     })
     .join('');
+}
+
+function renderMonths(assets, months) {
+  const cell = (asset, month) => {
+    const entry = asset.history.find((m) => m.month === month);
+    if (!entry) return '<td class="n void">·</td>';
+    if (entry.skipped) return '<td class="n miss" title="sem pagamento">não pagou</td>';
+    const title = [
+      entry.perShare != null ? `R$ ${perShare(entry.perShare)}/cota` : null,
+      entry.yield != null ? percent(entry.yield) : null,
+    ].filter(Boolean).join(' · ');
+    return `<td class="n" title="${title}">${plain(entry.value)}</td>`;
+  };
+
+  $('#head').innerHTML = `
+    <tr>
+      <th scope="col">Ticker</th>
+      ${months.map((m) => `<th scope="col" class="n">${monthLabel(m)}</th>`).join('')}
+      <th scope="col" class="n">Total</th>
+      <th scope="col" class="n">vs. mês ant.</th>
+      <th scope="col" class="n">vs. início</th>
+      <th scope="col">Situação</th>
+    </tr>`;
+
+  const totals = months.map((m) => assets.reduce((t, a) => t + (a.history.find((h) => h.month === m)?.value ?? 0), 0));
+  const grand = totals.reduce((t, v) => t + v, 0);
+
+  $('#rows').innerHTML = assets
+    .map((a) => {
+      const firstPaid = a.history.find((m) => !m.skipped);
+      const since = firstPaid && firstPaid.value && a.history[a.history.length - 1].value
+        ? (a.history[a.history.length - 1].value / firstPaid.value - 1) * 100
+        : null;
+      return `
+        <tr class="row" tabindex="0" role="button" aria-expanded="${ui.expanded.has(a.ticker)}" data-ticker="${a.ticker}">
+          <td class="ticker">${a.ticker}</td>
+          ${months.map((m) => cell(a, m)).join('')}
+          <td class="n">${plain(a.total)}</td>
+          <td class="n">${signed(a.change)}</td>
+          <td class="n">${signed(since)}</td>
+          <td>${stateCell(a)}</td>
+        </tr>` + (ui.expanded.has(a.ticker) ? renderDetail(a) : '');
+    })
+    .join('');
+
+  $('#foot').innerHTML = `
+    <tr>
+      <th scope="row">Carteira</th>
+      ${totals.map((v) => `<td class="n">${plain(v)}</td>`).join('')}
+      <td class="n">${plain(grand)}</td>
+      <td class="n">${signed(totals.length > 1 && totals[totals.length - 2] ? (totals[totals.length - 1] / totals[totals.length - 2] - 1) * 100 : null)}</td>
+      <td class="n">${signed(totals[0] ? (totals[totals.length - 1] / totals[0] - 1) * 100 : null)}</td>
+      <td></td>
+    </tr>`;
 }
 
 function render() {
@@ -380,7 +585,9 @@ function render() {
     .sort(SORTERS[ui.sort]);
 
   renderSummary(visible, months, current);
-  renderRows(visible);
+  $('#foot').innerHTML = '';
+  if (ui.view === 'month') renderMonths(visible, months);
+  else renderAssets(visible);
 }
 
 /* -------------------------------------------------- events */
@@ -396,8 +603,10 @@ $('#file').addEventListener('change', (event) => {
   event.target.value = '';
 });
 
+$('#refresh').addEventListener('click', () => loadQuotes(true));
+
 $('#reset').addEventListener('click', () => {
-  if (!confirm('Apagar os lançamentos e preços salvos neste navegador?')) return;
+  if (!confirm('Apagar os lançamentos salvos neste navegador?')) return;
   entries = [];
   sources = [];
   write(STORE.entries, entries);
@@ -406,7 +615,7 @@ $('#reset').addEventListener('click', () => {
 });
 
 $('#rows').addEventListener('click', (event) => {
-  if (event.target.matches('.price')) return;
+  if (event.target.matches('input')) return;
   const row = event.target.closest('.row');
   if (row) toggle(row.dataset.ticker);
 });
@@ -414,18 +623,26 @@ $('#rows').addEventListener('click', (event) => {
 $('#rows').addEventListener('keydown', (event) => {
   if (event.key !== 'Enter' && event.key !== ' ') return;
   const row = event.target.closest('.row');
-  if (!row) return;
+  if (!row || event.target.matches('input')) return;
   event.preventDefault();
   toggle(row.dataset.ticker);
 });
 
 $('#rows').addEventListener('change', (event) => {
-  const ticker = event.target.dataset.price;
+  const ticker = event.target.dataset.cost;
   if (!ticker) return;
   const value = Number(event.target.value);
-  if (value > 0) prices[ticker] = value;
-  else delete prices[ticker];
-  write(STORE.prices, prices);
+  if (value > 0) costs[ticker] = value;
+  else delete costs[ticker];
+  write(STORE.costs, costs);
+  render();
+});
+
+$('#views').addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  ui.view = button.dataset.view;
+  [...event.currentTarget.children].forEach((b) => b.classList.toggle('is-on', b === button));
   render();
 });
 
@@ -456,4 +673,5 @@ addEventListener('drop', (event) => {
 });
 
 render();
-ingestFolder();
+loadQuotes();
+ingestFolder().then(() => loadQuotes());

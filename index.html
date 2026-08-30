@@ -14,6 +14,7 @@
   </div>
   <div class="bar__tools">
     <span class="hint" id="status" role="status" aria-live="polite"></span>
+    <button type="button" class="button button--ghost" id="refresh">Cotações</button>
     <label class="button">
       <input type="file" id="file" accept="application/pdf" multiple>
       Adicionar extrato
@@ -35,6 +36,10 @@
     <dl class="summary" id="summary"></dl>
 
     <div class="controls">
+      <div class="segmented" id="views" role="group" aria-label="Visão">
+        <button type="button" data-view="asset" class="is-on">Por ativo</button>
+        <button type="button" data-view="month">Por mês</button>
+      </div>
       <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
         <button type="button" data-kind="fii" class="is-on">FIIs</button>
         <button type="button" data-kind="acao">Ações</button>
@@ -47,6 +52,7 @@
           <option value="total">Recebido</option>
           <option value="dy">DY do mês</option>
           <option value="dyAvg">DY médio</option>
+          <option value="change">Valorização</option>
           <option value="status">Situação</option>
           <option value="ticker">Ticker</option>
         </select>
@@ -55,29 +61,17 @@
 
     <div class="sheet">
       <table>
-        <thead>
-          <tr>
-            <th scope="col">Ticker</th>
-            <th scope="col">Histórico</th>
-            <th scope="col" class="n">Cotas</th>
-            <th scope="col" class="n">Preço</th>
-            <th scope="col" class="n">R$/cota</th>
-            <th scope="col" class="n">DY mês</th>
-            <th scope="col" class="n">DY médio</th>
-            <th scope="col" class="n">Recebido</th>
-            <th scope="col" class="n">Meses</th>
-            <th scope="col">Último</th>
-            <th scope="col">Situação</th>
-          </tr>
-        </thead>
+        <thead id="head"></thead>
         <tbody id="rows"></tbody>
+        <tfoot id="foot"></tfoot>
       </table>
     </div>
 
     <footer class="foot">
       <p>
-        Extratos não trazem cotação. Preencha <b>Preço</b> para calcular o yield;
-        o valor fica salvo neste navegador.
+        Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
+        cada mês usa o fechamento daquele mês. Preço médio de compra não consta no
+        extrato: informe na linha expandida para ver o ganho desde a compra.
       </p>
       <details>
         <summary id="sources">Extratos</summary>

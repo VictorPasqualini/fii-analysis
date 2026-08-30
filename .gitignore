@@ -16,3 +16,6 @@ __pycache__/
 
 # local server log
 .server.log
+
+# quote cache
+.cache/
