@@ -49,6 +49,7 @@
       <label class="field">
         Ordenar
         <select id="sort">
+          <option value="rating">Avaliação</option>
           <option value="total">Recebido</option>
           <option value="dy">DY do mês</option>
           <option value="dyAvg">DY médio</option>
@@ -72,7 +73,9 @@
         Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
         cada mês usa o fechamento daquele mês. O extrato não traz preço de compra: o preço
         médio é estimado pela cotação da janela em que a quantidade de cotas mudou, e pode
-        ser ajustado na linha expandida.
+        ser ajustado na linha expandida. A avaliação pontua só o que o extrato e a cotação
+        mostram — regularidade, renda, tendência e preço de entrada. Não olha fundamento
+        (P/VP, vacância, alavancagem, resultado) e não é recomendação.
       </p>
       <details>
         <summary id="sources">Extratos</summary>

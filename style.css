@@ -155,6 +155,16 @@ tbody tr:last-child td { border-bottom: 0; }
   color: var(--ink-3); font-size: 11px; cursor: help;
 }
 
+.grade { display: inline-flex; align-items: baseline; gap: 6px; cursor: help; }
+.grade b { font-variant-numeric: tabular-nums; font-size: 11px; color: var(--ink-3); font-weight: 500; }
+.grade--ok { color: var(--up); font-weight: 600; }
+.grade--hold { color: var(--ink); }
+.grade--watch { color: var(--hold); }
+.grade--bad { color: var(--down); }
+.grade--none { color: var(--ink-3); }
+
+.detail__grade { margin-top: -4px; }
+
 .delta { font-variant-numeric: tabular-nums; }
 .delta--up { color: var(--up); }
 .delta--down { color: var(--down); }

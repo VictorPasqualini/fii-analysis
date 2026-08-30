@@ -18,6 +18,7 @@ Per asset:
 - Average yield, annualised yield, and how many months of income pay the position back
 - Change against the previous month and against the first payment
 - Payment status: up to date, skipped a month, late, or stopped paying
+- A rating (see below) with the numbers behind it
 - First payment month, and any change in the share count between two payments,
   shown as a `+32` / `-10` chip on the position
 - Estimated average purchase price, which adds gain since purchase, total return
@@ -74,6 +75,33 @@ needs nothing more than a new rule.
 
 Tickers ending in `11` are classified as FIIs, everything else as stocks; the tabs
 filter between them.
+
+## The rating
+
+Each asset gets a score from 0 to 100 and one of four labels — *Reforçar*, *Manter*,
+*Observar*, *Evitar* — built only from what the statement and the closes contain:
+
+| Component | Weight (REIT / stock) | Measures |
+| --- | --- | --- |
+| Regularity | 35% / — | months paid, skips, months since the last payment |
+| Income | 30% / 45% | average monthly yield |
+| Trend | 20% / 25% | last payment per share against the average of the earlier ones |
+| Entry | 15% / 30% | price change since the first month in the data |
+
+Income and entry are scored half against a fixed band and half against the rest of the
+portfolio. The band alone flattens the ranking — Brazilian REITs cluster around 1% a
+month, and a market-wide drop makes every entry look cheap — while a pure ranking would
+always crown someone no matter how weak the whole set is. Regularity only counts for
+REITs; a stock paying twice a year is not misbehaving, so its weight moves to income.
+
+Two corrections apply after the weighted sum: a yield far above the pack costs 10 points,
+because it is usually capital coming back rather than income, and an asset that is late or
+has stopped paying is capped at 45. Fewer than three priced payments produces no score at
+all.
+
+The rating reads an income stream, not a company. Nothing in a bank statement describes
+vacancy, leverage, debt, contract duration or results, and a few months of history is a
+small sample. It ranks what is in the data; it is not investment advice.
 
 ## Positions, buys and sells
 

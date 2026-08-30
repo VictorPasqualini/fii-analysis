@@ -365,6 +365,103 @@ function buildAsset(ticker, own, current) {
   };
 }
 
+/*
+ * A mechanical read of the only evidence the document carries: how reliably the asset
+ * paid, how much it pays per real invested, where the payment is heading, and how the
+ * price moved while it paid. It ranks an income stream, not a company — nothing here
+ * knows about vacancy, leverage, debt or results.
+ *
+ * Income and entry price are scored half against a fixed band and half against the rest
+ * of the portfolio. The band alone flattens everything (Brazilian FIIs cluster near 1%
+ * a month, and a market-wide drop makes every entry look cheap); the ranking alone would
+ * always crown someone, however weak the whole set is.
+ *
+ * Weights differ by class because a FII skipping a month is a defect, while a stock
+ * paying twice a year is normal; regularity's weight moves to the income level.
+ */
+const RATING = {
+  fii: { regular: 0.35, income: 0.30, trend: 0.20, entry: 0.15, band: [0.70, 1.40], high: 1.60 },
+  acao: { regular: 0, income: 0.45, trend: 0.25, entry: 0.30, band: [0.20, 0.80], high: 1.20 },
+};
+const GRADES = [
+  { from: 70, label: 'Reforçar', tone: 'ok' },
+  { from: 52, label: 'Manter', tone: 'hold' },
+  { from: 35, label: 'Observar', tone: 'watch' },
+  { from: -1, label: 'Evitar', tone: 'bad' },
+];
+
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
+const inBand = ([low, high], value) => clamp01((value - low) / (high - low));
+
+/* Position of a value among its peers, 0 for the worst and 1 for the best. */
+function rankOf(values, value) {
+  if (values.length < 2) return 0.5;
+  const sorted = values.slice().sort((a, b) => a - b);
+  return sorted.indexOf(value) / (sorted.length - 1);
+}
+
+function scorable(asset) {
+  return asset.history.filter((m) => !m.skipped && m.perShare != null).length >= 3 && asset.avgYield != null;
+}
+
+function trendOf(asset) {
+  const paid = asset.history.filter((m) => !m.skipped && m.perShare != null);
+  const earlier = paid.slice(0, -1);
+  const baseline = earlier.reduce((sum, m) => sum + m.perShare, 0) / earlier.length;
+  return paid[paid.length - 1].perShare / baseline;
+}
+
+function rate(asset, portfolio) {
+  const rule = RATING[asset.class];
+  const paid = asset.history.filter((m) => !m.skipped && m.perShare != null);
+
+  if (!scorable(asset)) {
+    return {
+      score: null,
+      label: 'Poucos dados',
+      tone: 'none',
+      notes: [`${paid.length} pagamento${paid.length === 1 ? '' : 's'} com cotação e quantidade no período`,
+        'Adicione extratos de períodos anteriores para avaliar'],
+    };
+  }
+
+  const peers = portfolio.filter((a) => a.class === asset.class && scorable(a));
+  const trend = trendOf(asset);
+  const parts = {
+    regular: clamp01(1 - asset.skipped * 0.35 - Math.max(0, asset.gap - 1) * 0.5),
+    income: (inBand(rule.band, asset.avgYield) + rankOf(peers.map((a) => a.avgYield), asset.avgYield)) / 2,
+    /* A third more per share is as good as this gets; a third less, as bad. */
+    trend: clamp01(0.5 + (trend - 1) * 1.5),
+    /* Income being equal, a price that fell is a cheaper entry than one that ran up. */
+    entry: (clamp01(0.5 - (asset.priceChange ?? 0) / 20)
+      + rankOf(peers.map((a) => -(a.priceChange ?? 0)), -(asset.priceChange ?? 0))) / 2,
+  };
+
+  const weight = rule.regular ? rule : { ...rule, income: rule.income + rule.regular };
+  let score = Math.round(100 * Object.keys(parts).reduce((sum, key) => sum + parts[key] * weight[key], 0));
+
+  const notes = [
+    `Pagou ${paid.length} de ${asset.history.length} ${asset.history.length === 1 ? 'mês' : 'meses'}${asset.skipped ? ` · ${asset.skipped} sem pagamento` : ''}`,
+    `DY médio ${percent(asset.avgYield)} ao mês · ${percent(asset.avgYield * 12)} ao ano`,
+    `Rendimento por cota ${signed((trend - 1) * 100)} contra a média anterior`,
+    `Cotação ${signed(asset.priceChange)} desde ${monthLabel(asset.firstMonth)}`,
+  ];
+
+  /* A yield this far above the pack is usually capital coming back, not income. */
+  if (asset.avgYield > rule.high) {
+    score -= 10;
+    notes.push('Renda acima do usual: verificar se não é devolução de capital');
+  }
+  if (asset.state !== 'ok') {
+    score = Math.min(score, 45);
+    notes.push('Pagamento fora do padrão: confirmar se houve venda ou suspensão');
+  }
+  if (paid.length < 6) notes.push('Histórico curto: a nota melhora com mais extratos');
+
+  const grade = GRADES.find((g) => score >= g.from);
+  return { score, label: grade.label, tone: grade.tone, parts, notes };
+}
+
 function summarise() {
   const stamps = [...entries.map((e) => e.date), ...trades.map((t) => t.date)].sort();
   const months = [monthOf(stamps[0]), monthOf(stamps[stamps.length - 1])];
@@ -374,10 +471,14 @@ function summarise() {
     if (!grouped.has(entry.ticker)) grouped.set(entry.ticker, []);
     grouped.get(entry.ticker).push(entry);
   }
+  const assets = [...grouped].map(([ticker, own]) => buildAsset(ticker, own, current));
+  /* Half of the rating is a comparison, so every asset has to exist before any is rated. */
+  assets.forEach((asset) => { asset.rating = rate(asset, assets); });
+
   return {
     months: monthRange(months[0], current),
     current,
-    assets: [...grouped].map(([ticker, own]) => buildAsset(ticker, own, current)),
+    assets,
   };
 }
 
@@ -407,6 +508,12 @@ function stateCell(asset) {
     : asset.state === 'ok' ? ''
       : ` ${asset.gap} ${asset.gap > 1 ? 'meses' : 'mês'}`;
   return `<span class="mark ${STATE_CLASS[asset.state]}">${STATE_LABEL[asset.state]}${detail}</span>`;
+}
+
+function ratingCell(asset) {
+  const { score, label, tone, notes } = asset.rating;
+  return `<span class="grade grade--${tone}" title="${escapeHtml(notes.join(' · '))}">${label}${
+    score != null ? `<b>${score}</b>` : ''}</span>`;
 }
 
 function moveChip(asset) {
@@ -442,6 +549,7 @@ function say(message, clearAfter) {
 }
 
 const SORTERS = {
+  rating: (a, b) => (b.rating.score ?? -1) - (a.rating.score ?? -1) || b.total - a.total,
   total: (a, b) => b.total - a.total,
   dy: (a, b) => (b.yield ?? -1) - (a.yield ?? -1),
   dyAvg: (a, b) => (b.avgYield ?? -1) - (a.avgYield ?? -1),
@@ -518,6 +626,9 @@ function renderDetail(asset) {
     ].filter(Boolean)
     : [];
 
+  const { score, label, notes } = asset.rating;
+  const gradeFacts = [`Avaliação <b>${label}</b>${score != null ? ` · ${score}/100` : ''}`, ...notes];
+
   const rows = asset.history
     .slice()
     .reverse()
@@ -535,7 +646,7 @@ function renderDetail(asset) {
 
   return `
     <tr class="detail">
-      <td colspan="12">
+      <td colspan="13">
         <div class="detail__box">
           <div class="detail__head">${facts.map((f) => `<span>${f}</span>`).join('')}</div>
           <div class="detail__head">
@@ -546,6 +657,7 @@ function renderDetail(asset) {
             </label>
             ${costFacts.map((f) => `<span>${f}</span>`).join('')}
           </div>
+          <div class="detail__head detail__grade">${gradeFacts.map((f) => `<span>${f}</span>`).join('')}</div>
           <table>
             <thead>
               <tr>
@@ -580,6 +692,7 @@ function renderAssets(assets) {
       <th scope="col" class="n">Recebido</th>
       <th scope="col" class="n">Meses</th>
       <th scope="col">Situação</th>
+      <th scope="col">Avaliação</th>
     </tr>`;
 
   $('#rows').innerHTML = assets
@@ -599,6 +712,7 @@ function renderAssets(assets) {
           <td class="n">${money(a.total)}</td>
           <td class="n">${a.paidMonths}</td>
           <td>${stateCell(a)}</td>
+          <td>${ratingCell(a)}</td>
         </tr>`;
       return open ? row + renderDetail(a) : row;
     })
