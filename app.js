@@ -8,6 +8,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc =
 
 const STORE = {
   entries: 'proventos.entries',
+  trades: 'proventos.trades',
   costs: 'proventos.costs',
   sources: 'proventos.sources',
   quotes: 'proventos.quotes',
@@ -20,6 +21,7 @@ const read = (key, fallback) => {
 const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
 
 let entries = read(STORE.entries, []);
+let trades = read(STORE.trades, []);
 let costs = read(STORE.costs, {});
 let sources = read(STORE.sources, []);
 let quotes = read(STORE.quotes, { at: 0, data: {} });
@@ -34,6 +36,9 @@ const RULES = [
   { match: /JUROS\s+S\/\s*CAPITAL/i, kind: 'JCP' },
   { match: /PROVENTOS?/i, kind: 'Provento' },
 ];
+/* Trades settle as one aggregated note, with no ticker and no share count. */
+const TRADE = /OPERA[ÇC][ÕO]ES\s+EM\s+BOLSA/i;
+const NOTE = /NOTA\s+N[º°O]?\s*(\d+)/i;
 const LINE = /^(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})\s+(.+)$/;
 const MONEY = /(-?)R\$\s?([\d.]+,\d{2})/g;
 const TICKER = /\b([A-Z]{4}\d{1,2})\b/;
@@ -79,27 +84,41 @@ async function pdfToLines(data) {
 }
 
 function parseLines(lines) {
-  const found = [];
-  for (const raw of lines) {
-    const line = raw.replace(/\s+/g, ' ').trim();
+  const clean = lines.map((line) => line.replace(/\s+/g, ' ').trim());
+  const income = [];
+  const notes = [];
+
+  clean.forEach((line, index) => {
     const columns = LINE.exec(line);
-    if (!columns) continue;
+    if (!columns) return;
 
     const [, , movedAt, body] = columns;
-    const rule = RULES.find((r) => r.match.test(body));
-    if (!rule) continue;
+    /* A description can wrap to its own line; the dated line keeps the amounts. */
+    const context = [body, clean[index - 1], clean[index + 1]]
+      .filter((text) => text && !LINE.test(text))
+      .join(' ');
 
     const amounts = [...body.matchAll(MONEY)].map((m) => (m[1] === '-' ? -1 : 1) * toNumber(m[2]));
-    const ticker = TICKER.exec(body);
-    if (!amounts.length || !ticker) continue;
-
+    if (!amounts.length) return;
     /* Statement columns end with "value balance"; single value means no balance. */
     const value = amounts.length >= 2 ? amounts[amounts.length - 2] : amounts[0];
     const balance = amounts.length >= 2 ? amounts[amounts.length - 1] : null;
-    if (value <= 0) continue;
+
+    /* A self-describing line wins; context only fills in wrapped descriptions. */
+    const ownRule = RULES.find((r) => r.match.test(body));
+    const ownTicker = TICKER.exec(body);
+
+    if (!(ownRule && ownTicker) && TRADE.test(context)) {
+      notes.push({ date: toISO(movedAt), value, note: (NOTE.exec(context) || [])[1] ?? null });
+      return;
+    }
+
+    const rule = ownRule || RULES.find((r) => r.match.test(context));
+    const ticker = ownTicker || TICKER.exec(context);
+    if (!rule || !ticker || value <= 0) return;
 
     const shares = SHARES.exec(body);
-    found.push({
+    income.push({
       date: toISO(movedAt),
       ticker: ticker[1],
       shares: shares ? Number(shares[1].replace(/\./g, '')) : null,
@@ -107,22 +126,28 @@ function parseLines(lines) {
       balance,
       kind: rule.kind,
     });
-  }
-  return found;
+  });
+
+  return { income, notes };
 }
 
 /* -------------------------------------------------- ingestion */
 
 const fingerprint = (e) => [e.date, e.kind, e.ticker, e.shares, e.value, e.balance].join('|');
+const noteprint = (n) => [n.date, n.note, n.value].join('|');
 
 async function ingest(name, data) {
   const known = new Set(entries.map(fingerprint));
-  const parsed = parseLines(await pdfToLines(data));
-  const fresh = parsed.filter((e) => !known.has(fingerprint(e)));
+  const seenNotes = new Set(trades.map(noteprint));
+  const { income, notes } = parseLines(await pdfToLines(data));
+  const fresh = income.filter((e) => !known.has(fingerprint(e)));
 
   entries = entries.concat(fresh).sort((a, b) => a.date.localeCompare(b.date));
-  sources = sources.filter((s) => s.name !== name).concat({ name, count: parsed.length });
+  trades = trades.concat(notes.filter((n) => !seenNotes.has(noteprint(n))))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  sources = sources.filter((s) => s.name !== name).concat({ name, count: income.length });
   write(STORE.entries, entries);
+  write(STORE.trades, trades);
   write(STORE.sources, sources);
   return fresh.length;
 }
@@ -247,6 +272,11 @@ function buildAsset(ticker, own, current) {
     month.yield = month.perShare && month.close ? (month.perShare / month.close) * 100 : null;
     const previous = history[i - 1];
     month.change = previous && previous.value ? (month.value / previous.value - 1) * 100 : null;
+    /* Trades are not itemised in the statement; the share count on each payment is. */
+    month.sharesChange = previous && previous.shares != null && month.shares != null
+      && month.shares !== previous.shares
+      ? month.shares - previous.shares
+      : null;
   });
 
   const payments = history.filter((m) => !m.skipped);
@@ -278,6 +308,7 @@ function buildAsset(ticker, own, current) {
     yield: last.yield,
     avgYield: avgPerShare && price ? (avgPerShare / price) * 100 : null,
     change: last.change,
+    moves: history.filter((m) => m.sharesChange),
     paidMonths: payments.length,
     firstMonth: first,
     lastMonth: last.month,
@@ -293,8 +324,9 @@ function buildAsset(ticker, own, current) {
 }
 
 function summarise() {
-  const months = [...new Set(entries.map((e) => monthOf(e.date)))].sort();
-  const current = months[months.length - 1];
+  const stamps = [...entries.map((e) => e.date), ...trades.map((t) => t.date)].sort();
+  const months = [monthOf(stamps[0]), monthOf(stamps[stamps.length - 1])];
+  const current = months[1];
   const grouped = new Map();
   for (const entry of entries) {
     if (!grouped.has(entry.ticker)) grouped.set(entry.ticker, []);
@@ -333,6 +365,13 @@ function stateCell(asset) {
     : asset.state === 'ok' ? ''
       : ` ${asset.gap} ${asset.gap > 1 ? 'meses' : 'mês'}`;
   return `<span class="mark ${STATE_CLASS[asset.state]}">${STATE_LABEL[asset.state]}${detail}</span>`;
+}
+
+function moveChip(asset) {
+  const move = asset.moves[asset.moves.length - 1];
+  if (!move) return '';
+  const window = `entre ${monthLabel(shiftMonth(move.month, -1))} e ${monthLabel(move.month)}`;
+  return ` <span class="chip" title="${move.sharesChange > 0 ? 'Compra' : 'Venda'} ${window}">${move.sharesChange > 0 ? '+' : '−'}${Math.abs(move.sharesChange)}</span>`;
 }
 
 function sparkline(history) {
@@ -415,6 +454,8 @@ function renderDetail(asset) {
     `Média mensal <b>${money(asset.average)}</b>`,
     asset.avgYield ? `Yield ao ano <b>${percent(asset.avgYield * 12)}</b>` : null,
     asset.position ? `Retorno da posição em <b>${Math.round(asset.position / asset.average)} meses</b>` : null,
+    `Primeiro pagamento <b>${monthLabel(asset.firstMonth)}</b>`,
+    ...asset.moves.map((m) => `Posição <b>${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)} cotas</b> entre ${monthLabel(shiftMonth(m.month, -1))} e ${monthLabel(m.month)}`),
   ].filter(Boolean);
 
   const costFacts = asset.cost
@@ -432,7 +473,7 @@ function renderDetail(asset) {
       <tr${m.skipped ? ' class="miss"' : ''}>
         <td>${monthLabel(m.month)}</td>
         <td class="n">${m.skipped ? '<span class="void">não pagou</span>' : money(m.value)}</td>
-        <td class="n">${m.shares ?? '—'}</td>
+        <td class="n">${m.shares ?? '—'}${m.sharesChange ? ` <span class="chip">${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)}</span>` : ''}</td>
         <td class="n">${m.perShare != null ? `R$ ${perShare(m.perShare)}` : dash}</td>
         <td class="n">${m.close != null ? money(m.close) : dash}</td>
         <td class="n">${m.yield != null ? percent(m.yield) : dash}</td>
@@ -496,7 +537,7 @@ function renderAssets(assets) {
         <tr class="row" tabindex="0" role="button" aria-expanded="${open}" data-ticker="${a.ticker}">
           <td class="ticker">${a.ticker}</td>
           <td>${sparkline(a.history)}</td>
-          <td class="n">${a.shares ?? dash}</td>
+          <td class="n">${a.shares ?? dash}${moveChip(a)}</td>
           <td class="n">${a.price != null ? money(a.price) : dash}</td>
           <td class="n">${signed(a.priceChange)}</td>
           <td class="n">${a.perShare != null ? `R$ ${perShare(a.perShare)}` : dash}</td>
@@ -555,7 +596,22 @@ function renderMonths(assets, months) {
     })
     .join('');
 
-  $('#foot').innerHTML = `
+  const notes = months.map((month) => trades.filter((t) => monthOf(t.date) === month));
+  const noteRow = notes.some((list) => list.length)
+    ? `<tr>
+        <th scope="row">Negócios</th>
+        ${notes.map((list) => {
+          const net = list.reduce((t, n) => t + n.value, 0);
+          if (!list.length) return '<td class="n void">·</td>';
+          const label = list.map((n) => `nota ${n.note ?? '—'}`).join(', ');
+          return `<td class="n ${net < 0 ? 'delta--down' : 'delta--up'}" title="${label}">${plain(net)}</td>`;
+        }).join('')}
+        <td class="n">${plain(trades.reduce((t, n) => t + n.value, 0))}</td>
+        <td colspan="3"><span class="void">compras e vendas não são detalhadas por ticker</span></td>
+      </tr>`
+    : '';
+
+  $('#foot').innerHTML = noteRow + `
     <tr>
       <th scope="row">Carteira</th>
       ${totals.map((v) => `<td class="n">${plain(v)}</td>`).join('')}
@@ -608,8 +664,10 @@ $('#refresh').addEventListener('click', () => loadQuotes(true));
 $('#reset').addEventListener('click', () => {
   if (!confirm('Apagar os lançamentos salvos neste navegador?')) return;
   entries = [];
+  trades = [];
   sources = [];
   write(STORE.entries, entries);
+  write(STORE.trades, trades);
   write(STORE.sources, sources);
   render();
 });

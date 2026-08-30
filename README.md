@@ -18,12 +18,15 @@ Per asset:
 - Average yield, annualised yield, and how many months of income pay the position back
 - Change against the previous month and against the first payment
 - Payment status: up to date, skipped a month, late, or stopped paying
+- First payment month, and any change in the share count between two payments,
+  shown as a `+32` / `-10` chip on the position
 - Optional average purchase price, which adds gain since purchase, total return
   including income, and yield on cost
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio,
-and the change against the previous month and against the start.
+the change against the previous month and against the start, and a row with the net
+cash of the brokerage notes settled in each month.
 
 Portfolio cards: income received, monthly average and median, current month against
 the previous one, yield on the current position, and price appreciation since the
@@ -72,12 +75,32 @@ needs nothing more than a new rule.
 Tickers ending in `11` are classified as FIIs, everything else as stocks; the tabs
 filter between them.
 
+## Positions, buys and sells
+
+An account statement records cash, not custody: trades settle as a single aggregated
+line per brokerage note (`OPERAÇÕES EM BOLSA ... NOTA Nº`), carrying neither a ticker
+nor a quantity. Exact purchase and sale dates per asset therefore cannot be recovered
+from this document alone. What the report derives instead:
+
+- **Position changes.** Every payment line states the share count it was paid on, so a
+  difference between two consecutive payments bounds the trade: a fund paid on 2 shares
+  in July and on 34 in August gained 32 shares between those two months.
+- **First payment.** An asset appearing for the first time usually means a recent buy,
+  and an asset that stops paying may have been sold rather than have suspended payments.
+- **Net trade cash per month**, from the brokerage notes, in the monthly matrix.
+
+Exact per-ticker buy and sell dates require a different document — a brokerage note
+(*nota de corretagem*) or a B3 custody movement report. Both would be parsed by adding
+a rule, as described above.
+
 ## Limitations
 
 - Share counts come from the payment lines themselves, so an asset only appears
   once it has paid something.
 - Purchase price is not part of a statement; it is the one number entered by hand,
   and only affects the gain-since-purchase figures.
+- Trades are aggregated per brokerage note, so buys and sells are bounded to a month
+  window rather than dated, and are not attributed to a ticker.
 - Quotes come from a public endpoint with no contract behind it. A ticker it does
   not know simply shows no price.
 
