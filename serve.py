@@ -2,14 +2,17 @@
 
 Browsers cannot call either source directly (no CORS headers), so the static
 server doubles as a thin proxy. /api/quotes?tickers=A,B,C answers with the current
-price plus the monthly closes used to price each payment; /api/funds?tickers=A,B,C
-answers with net assets, book value per share, shareholders and what each fund
-holds, taken from the monthly reports every Brazilian REIT files with the CVM.
+price, the monthly closes used to price each payment and the dividends the quote API
+knows about; /api/funds?tickers=A,B,C answers with net assets, book value per share,
+shareholders and what each fund holds, taken from the monthly reports every Brazilian
+REIT files with the CVM; /api/stocks?tickers=A,B,C answers with the sector and the
+figures behind a company, which no fund filing covers.
 
     python serve.py [port]
 """
 
 import csv
+import http.cookiejar
 import io
 import json
 import sys
@@ -29,15 +32,24 @@ ROOT = Path(__file__).parent
 CACHE_DIR = ROOT / ".cache"
 CACHE_TTL = 30 * 60  # seconds
 PROFILE_TTL = 30 * 24 * 60 * 60  # a fund's name and industry outlive its price
-CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5y&interval=1mo"
+USER_AGENT = "Mozilla/5.0"
+CHART_URL = ("https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+             "?range=5y&interval=1mo&events=div")
 SEARCH_URL = "https://query2.finance.yahoo.com/v1/finance/search?q={symbol}&quotesCount=1&newsCount=0"
+SUMMARY_URL = ("https://query1.finance.yahoo.com/v10/finance/quoteSummary/{symbol}"
+               "?modules=assetProfile,summaryDetail,defaultKeyStatistics,financialData&crumb={crumb}")
+COOKIE_URL = "https://fc.yahoo.com"
+CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
+STOCK_TTL = 24 * 60 * 60  # balance sheets are quarterly; a day is fresh enough
 FII_URL = "https://dados.cvm.gov.br/dados/FII/DOC/INF_MENSAL/DADOS/inf_mensal_fii_{year}.zip"
 FIAGRO_URL = "https://dados.cvm.gov.br/dados/FIAGRO/DOC/INF_MENSAL/DADOS/inf_mensal_fiagro_{month}.zip"
 FUNDS_TTL = 7 * 24 * 60 * 60  # the filings are monthly, and late
 TIMEOUT = 15
 
 _lock = threading.Lock()
-_stores = {"quotes": {}, "profiles": {}, "funds": {}}
+_stores = {"quotes": {}, "profiles": {}, "funds": {}, "stocks": {}}
+_session_lock = threading.Lock()
+_session = None
 
 
 def _load_cache():
@@ -56,9 +68,12 @@ def _save_cache(name):
         pass
 
 
+def asking(url):
+    return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+
 def get_json(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    with urllib.request.urlopen(asking(url), timeout=TIMEOUT) as response:
         return json.load(response)
 
 
@@ -103,10 +118,18 @@ def fetch(ticker):
         month = (datetime.fromtimestamp(stamp, timezone.utc) + offset).strftime("%Y-%m")
         closes[month] = round(close, 4)
 
+    # Ex-dividend dates, which the statement does not carry: three months of payments
+    # say nothing about how often a company pays, and five years of these do.
+    paid = {}
+    for event in ((result.get("events") or {}).get("dividends") or {}).values():
+        month = (datetime.fromtimestamp(event["date"], timezone.utc) + offset).strftime("%Y-%m")
+        paid[month] = round(paid.get(month, 0) + event["amount"], 6)
+
     price = meta.get("regularMarketPrice")
     if price is None and closes:
         price = closes[max(closes)]
-    return {"price": price, "currency": meta.get("currency", "BRL"), "closes": closes}
+    return {"price": price, "currency": meta.get("currency", "BRL"),
+            "closes": closes, "dividends": paid}
 
 
 def fetch_profile(ticker):
@@ -124,11 +147,82 @@ def describe(ticker):
             **cached("profiles", PROFILE_TTL, ticker, fetch_profile)}
 
 
+# ------------------------------------------------------------------ company figures
+
+
+def open_session():
+    """The company endpoint answers only to a cookie and the crumb minted for it."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        opener.open(asking(COOKIE_URL), timeout=TIMEOUT)
+    except urllib.error.HTTPError:
+        pass  # the request fails and still hands over the cookie, which is the point
+    with opener.open(asking(CRUMB_URL), timeout=TIMEOUT) as response:
+        return opener, response.read().decode().strip()
+
+
+def get_summary(ticker):
+    """One session for the whole process, minted again when the crumb ages out."""
+    global _session
+    for attempt in (1, 2):
+        with _session_lock:
+            if _session is None:
+                _session = open_session()
+            opener, crumb = _session
+        url = SUMMARY_URL.format(symbol=urllib.parse.quote(symbol_for(ticker)),
+                                 crumb=urllib.parse.quote(crumb))
+        try:
+            with opener.open(asking(url), timeout=TIMEOUT) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in (401, 403) or attempt == 2:
+                raise
+            with _session_lock:
+                _session = None
+    raise ValueError("no crumb")
+
+
+def figure(section, field, scale=1):
+    """Every number arrives wrapped in a formatting envelope, or does not arrive."""
+    value = section.get(field)
+    if isinstance(value, dict):
+        value = value.get("raw")
+    return round(value * scale, 6) if isinstance(value, (int, float)) else None
+
+
+def fetch_stock(ticker):
+    """What a share is and what stands behind it: sector, size, and the ratios that say
+    whether the dividend comes out of profit or out of the balance sheet."""
+    result = (get_summary(ticker)["quoteSummary"]["result"] or [{}])[0]
+    profile = result.get("assetProfile") or {}
+    detail = result.get("summaryDetail") or {}
+    stats = result.get("defaultKeyStatistics") or {}
+    books = result.get("financialData") or {}
+
+    paid_out = figure(detail, "dividendYield") or figure(detail, "trailingAnnualDividendYield")
+    return {
+        "sector": profile.get("sector"),
+        "industry": profile.get("industry"),
+        "marketCap": figure(detail, "marketCap") or figure(stats, "marketCap"),
+        # A yield quoted as 11.68 and one quoted as 0.1168 are the same number.
+        "dividendYield": paid_out / 100 if paid_out and paid_out > 1 else paid_out,
+        "payout": figure(detail, "payoutRatio"),
+        "earnings": figure(detail, "trailingPE"),
+        "priceToBook": figure(stats, "priceToBook"),
+        "returnOnEquity": figure(books, "returnOnEquity"),
+        "margin": figure(books, "profitMargins"),
+        # Filed as a percentage of equity; kept as the fraction the rest of the payload uses.
+        "debt": figure(books, "debtToEquity", 0.01),
+        "revenueGrowth": figure(books, "revenueGrowth"),
+        "earningsGrowth": figure(books, "earningsGrowth"),
+    }
+
+
 # ------------------------------------------------------------------ CVM filings
 
 def download(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(asking(url), timeout=60) as response:
         return response.read()
 
 
@@ -366,6 +460,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if self.path.startswith("/api/funds"):
             self.send_json(fundamentals(self.tickers()))
+            return
+        if self.path.startswith("/api/stocks"):
+            tickers = self.tickers()
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                figures = pool.map(lambda t: cached("stocks", STOCK_TTL, t, fetch_stock), tickers)
+                self.send_json(dict(zip(tickers, figures)))
             return
         super().do_GET()
 

@@ -5,9 +5,10 @@ report for Brazilian REITs (FIIs) and stocks.
 
 Statements are parsed in the browser with pdf.js and never leave the machine. The
 only outbound traffic is the ticker list, sent by a small local proxy to a public
-quote API so prices and monthly closes can be filled in automatically, and to the
-Brazilian securities regulator's open data, for the monthly report every fund files.
-No build step, no database, no API key.
+quote API so prices, monthly closes and declared dividends can be filled in
+automatically, to the Brazilian securities regulator's open data, for the monthly
+report every fund files, and to the same quote provider's company endpoint, for the
+figures behind a share. No build step, no database, no API key.
 
 ## What it shows
 
@@ -19,7 +20,9 @@ Per asset:
 - Average yield, annualised yield, and how many months of income pay the position back
 - Yield against the previous month that paid and against the first one, in percentage
   points, so a month that paid more on a dearer share does not read as an improvement
-- Payment status: up to date, skipped a month, late, or stopped paying
+- Payment status — up to date, skipped a month, late, or stopped paying — measured
+  against the asset's own payment schedule, so a company paying quarterly is not
+  reported as two months late
 - A rating (see below) with the numbers behind it
 - First payment month, and any change in the share count between two payments,
   stated in the expanded row
@@ -29,17 +32,27 @@ Per asset:
   positions can be read apart
 - Net assets, book value per share, price to book, and the number of shareholders, as
   filed with the regulator
-- What the fund declares it actually holds, broken down by asset class — CRIs, LCIs and
-  LIGs, debentures, agribusiness receivables, property, stakes in companies, shares of
-  other funds, FIDC and FIP shares, stocks — plus the balance-sheet risks that follow
-  from it: debt against net assets, the share sitting in construction and land, overdue
-  receivables, share amortisation, and the drift of book value per share across the
-  months the fund has filed
+- What the fund declares it actually holds, drawn as a single stacked bar with its
+  legend and broken down by asset class — CRIs, LCIs and LIGs, debentures, agribusiness
+  receivables, property, stakes in companies, shares of other funds, FIDC and FIP shares,
+  stocks — plus the balance-sheet risks that follow from it: debt against net assets, the
+  share sitting in construction and land, overdue receivables, share amortisation, and the
+  drift of book value per share across the months the fund has filed
+- For a share, what stands behind it instead: sector and industry, market capitalisation,
+  price to earnings, price to book, payout, return on equity, net margin, debt against
+  equity, revenue and profit growth, and two years of declared dividends per share as a
+  small chart, with the payment schedule read off it
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio, the
 yield change against the previous month and against the start, and a row with the net
 cash of the brokerage notes settled in each month.
+
+Analysis view: the rating model written out — every component with its weight per class
+and what it reads, every discount and ceiling with the threshold that triggers it, the
+label bands, and where each number comes from — followed by one card per asset held
+today, with its score, its portfolio or dividend chart, and every signal behind the score
+next to a plain *bom* / *atenção* / *ruim* verdict.
 
 Portfolio cards: income received, monthly average and median, current month against the
 previous one, yield on the current position, the amount put in at the estimated purchase
@@ -58,11 +71,13 @@ Open <http://localhost:8000>. Everything in `pdfs/` is read on load; files can a
 be dropped on the page or picked with **Adicionar extrato**. The page is dark, and says
 so through `color-scheme`, so scrollbars and native controls follow.
 
-`serve.py` serves the page and exposes two endpoints, both caching to `.cache/`:
-`/api/quotes?tickers=A,B,C` fetches the current price and 5 years of monthly closes
-per ticker (30 minutes), and `/api/funds?tickers=A,B,C` answers with the filings
-described below (7 days, as the reports are monthly). Plain `python -m http.server`
-also works, but without prices every yield column stays empty.
+`serve.py` serves the page and exposes three endpoints, all caching to `.cache/`:
+`/api/quotes?tickers=A,B,C` fetches the current price, 5 years of monthly closes and the
+dividends declared over those years per ticker (30 minutes), `/api/funds?tickers=A,B,C`
+answers with the filings described below (7 days, as the reports are monthly), and
+`/api/stocks?tickers=A,B,C` answers with the company figures behind a share (24 hours, as
+a balance sheet closes once a quarter). Plain `python -m http.server` also works, but
+without prices every yield column stays empty.
 
 Parsed entries stay in `localStorage`, so statements from different periods can be
 added over time to build a longer history. Duplicates are detected by content and
@@ -89,26 +104,41 @@ extracted generically (`XXXX11` pattern and `S/ <n>`), so a new format usually
 needs nothing more than a new rule.
 
 Tickers ending in `11` are classified as FIIs, everything else as stocks; the tabs
-filter between them.
+filter between them. A subscription receipt is the exception: it trades under its fund's
+own root while the offer is open (`ABCD12` next to `ABCD11`), so a ticker ending in 12
+through 19 counts as a fund when its root is held, rather than being judged as if it were
+a company.
 
 ## The rating
 
 Each asset gets a score from 0 to 100 and one of four labels — *Reforçar*, *Manter*,
-*Observar*, *Evitar* — built only from what the statement and the closes contain:
+*Observar*, *Evitar*. The **Análise** tab renders this whole section from the same
+constants the score is computed with, so the page and this file cannot drift apart.
 
 | Component | Weight (REIT / stock) | Measures |
 | --- | --- | --- |
-| Regularity | 30% / — | months paid, skips, months since the last payment |
-| Income | 25% / 45% | average monthly yield |
-| Trend | 17% / 25% | last payment per share against the average of the earlier ones |
-| Entry | 13% / 30% | price change since the first month in the data |
-| Size | 15% / — | net assets filed with the regulator, on a log scale |
+| Regularity | 30% / 12% | months paid, skips, and time since the last payment, against the asset's own schedule |
+| Income | 25% / 28% | annual yield: average monthly income annualised for a fund, twelve months of dividends over the price for a share |
+| Trend | 17% / 15% | last payment per share against the average of the earlier ones; for a share, twelve months of dividends against the twelve before |
+| Entry | 13% / 15% | price change since the first month in the data |
+| Size | 15% / 10% | net assets filed with the regulator, or market capitalisation, on a log scale |
+| Quality | — / 20% | return on equity, net margin and payout |
 
 Income and entry are scored half against a fixed band and half against the rest of the
-portfolio. The band alone flattens the ranking — Brazilian REITs cluster around 1% a
-month, and a market-wide drop makes every entry look cheap — while a pure ranking would
-always crown someone no matter how weak the whole set is. Regularity only counts for
-REITs; a stock paying twice a year is not misbehaving, so its weight moves to income.
+portfolio. The band alone flattens the ranking — Brazilian REITs cluster near 12% a year,
+and a market-wide drop makes every entry look cheap — while a pure ranking would always
+crown someone no matter how weak the whole set is. The bands are 8.4% to 16.8% a year for
+a REIT and 3% to 10% for a share; above 19.2% and 15% respectively, income is treated as
+suspect rather than excellent.
+
+Both classes are scored on a yearly yield, because that is the only footing on which a
+fund paying every month and a company paying every quarter can be compared. Regularity
+keeps a small weight for shares, measured against the schedule the company actually keeps
+rather than against the calendar: the payment cadence is the median gap between declared
+dividends over the last three years, defaulting to monthly for a fund and quarterly for a
+share, and a quiet month inside that cadence is not a missed payment. A share's history
+is read from the declared dividends rather than from the statement, because a quarterly
+schedule does not fit in a quarter of statements.
 
 A component with nothing behind it — no filing for the fund, no payment schedule to keep —
 hands its weight to the others instead of scoring zero, so a missing report lowers
@@ -120,8 +150,10 @@ stopped paying is capped at 45. A fund with less than R$ 100 million in net asse
 capped at 65: a single default, vacancy or lawsuit moves a fund that size, its shares
 trade thinly, and its fixed costs are divided among fewer of them. A fund trading below
 70% of its book value is capped at 65 as well — the price is the market disagreeing with
-the portfolio the fund reported, and that disagreement is usually about credit. Fewer than
-three priced payments produces no score at all.
+the portfolio the fund reported, and that disagreement is usually about credit. A company
+worth less than R$ 2 billion on the market is capped at 70, for the liquidity and the
+swings that go with that size. A fund with fewer than three priced payments, or a share
+with fewer than four declared dividends, produces no score at all.
 
 Then the balance sheet is read for risk, because what a fund holds is what can go wrong
 with it: a loan defaults, a building empties, an unfinished one has no tenant yet. Each
@@ -140,15 +172,32 @@ than a fault in it: shares amortised during the filed months, which means part o
 arrived was capital coming back, and a portfolio held mostly through other funds, where
 there is a fee under the fee and the risk belongs to whoever is underneath.
 
+A share has no filing to read, so the same treatment falls on the company's own figures —
+whether the dividend comes out of profit or out of the balance sheet:
+
+| Signal | Threshold | Cost |
+| --- | --- | --- |
+| Payout above earnings | more than 100% of the trailing profit | 8 |
+| Loss | negative net margin over twelve months | 10 |
+| Debt | 150% of equity or more | 6 |
+| Profit falling | −20% or worse against a year earlier | 4 |
+| Full price | price to earnings above 20 | 3 |
+
 Book value per share is the slowest of these to lie. A fund distributing more than it
 earns, or carrying loans it has not yet written down, shows it there months before the
 price catches up — so the drift is annualised from the filed months and charged in
 proportion, not as a flat mark.
 
-The rating reads an income stream, the size of the fund behind it and the risks its own
-balance sheet declares — not a company. Nothing in a bank statement or a monthly filing
-describes vacancy, contract duration or the quality of a specific loan, and a few months
-of history is a small sample. It ranks what is in the data; it is not investment advice.
+Every measurement the score is built from is reported the same way — what it is, what it
+reads, and whether that reads well, badly or in between — on the expanded row and on the
+analysis card alike, so a score can always be taken apart into the readings that produced
+it.
+
+The rating reads an income stream, the size of what stands behind it, and the risks that
+statements, filings and public figures declare. Nothing there describes vacancy, contract
+duration, the quality of a specific loan, a company's governance or its debt maturities,
+and a few months of statements is a small sample. It ranks what is in the data; it is not
+investment advice.
 
 ## Fund type
 
@@ -170,8 +219,11 @@ Names are matched in order, industry only when no name rule hits, and anything s
 unmatched stays blank rather than guessed — a name like *Iridium* or *Hectare* says
 nothing about the portfolio behind it. Two escape hatches: add a rule for wording that
 repeats across funds, or write the exceptions into `types.json` in the project root
-(`{"ABCD11": "Papel"}`, ignored by git), which overrides everything else. Stocks are
-labelled *Ação* and skip the classification entirely.
+(`{"ABCD11": "Papel"}`, ignored by git), which overrides everything else.
+
+A share is typed by its sector instead, translated into the wording a broker here uses —
+*Energia e saneamento*, *Financeiro*, *Bens industriais* and so on — with the finer
+industry shown beside it on the row and on the card. `types.json` overrides that too.
 
 ## Fund size and balance sheet
 
@@ -261,13 +313,24 @@ a rule, as described above.
   Amortisation is stated on the row for that reason.
 - Administration fees are filed as a percentage on incomparable bases across funds, so
   they are deliberately left out rather than shown side by side.
+- A payment schedule is inferred, not declared: a company that pays a dividend and an
+  interest-on-equity instalment in consecutive months reads as paying more often than it
+  really does, and one that has just changed its policy is read on its old cadence until
+  three years of history catch up.
+- Company figures come from the same public endpoint as the quotes, computed on trailing
+  twelve months. A holding company that earns from stakes it does not consolidate can
+  report a net margin above 100%; the number is shown as filed and left out of the quality
+  score rather than read as excellence.
+- Nothing reconstructs a share's dividend history from the statements: a company held for
+  years but absent from the loaded period is rated on its declared dividends and on
+  today's price, not on what the position actually earned.
 
 ## Files
 
 - [index.html](index.html) — page structure
 - [style.css](style.css) — styling
 - [app.js](app.js) — PDF parsing, metrics, rendering
-- [serve.py](serve.py) — static server, quote proxy and regulator filings
+- [serve.py](serve.py) — static server, quote proxy, regulator filings and company figures
 - `pdfs/` — local folder for statements, ignored by git
 - `sold.json` — optional list of closed positions, ignored by git
 - `types.json` — optional per-ticker fund type overrides, ignored by git

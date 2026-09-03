@@ -40,6 +40,7 @@
       <div class="segmented" id="views" role="group" aria-label="Visão">
         <button type="button" data-view="asset" class="is-on">Por ativo</button>
         <button type="button" data-view="month">Por mês</button>
+        <button type="button" data-view="analysis">Análise</button>
       </div>
       <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
         <button type="button" data-kind="fii" class="is-on">FIIs</button>
@@ -64,13 +65,15 @@
       </label>
     </div>
 
-    <div class="sheet">
+    <div class="sheet" id="sheet">
       <table>
         <thead id="head"></thead>
         <tbody id="rows"></tbody>
         <tfoot id="foot"></tfoot>
       </table>
     </div>
+
+    <section class="analysis" id="analysis" hidden></section>
 
     <footer class="foot">
       <p>
@@ -88,7 +91,12 @@
         número de cotistas e a carteira declarada — CRI, LCI, debêntures, imóveis, cotas de
         outros fundos — vêm do informe mensal que cada fundo entrega à CVM, junto de
         alavancagem, obras e a variação do valor patrimonial da cota. O porte entra na nota,
-        e fundo com menos de R$ 100 milhões é limitado nela.
+        e fundo com menos de R$ 100 milhões é limitado nela. Ação é avaliada pelos mesmos
+        cinco eixos, com os números da empresa no lugar do informe — setor, valor de mercado,
+        P/L, P/VP, payout, retorno sobre o patrimônio, margem e dívida — e a frequência de
+        pagamento vem dos dividendos declarados: quem paga por trimestre não é cobrado por
+        um mês sem provento. A aba <b>Análise</b> explica peso por peso como a nota sai e
+        mostra, ativo por ativo, o que cada sinal lê.
       </p>
       <details>
         <summary id="sources">Extratos</summary>
