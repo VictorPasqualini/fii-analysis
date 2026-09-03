@@ -323,12 +323,17 @@ function buildAsset(ticker, own, current) {
   for (let i = history.length - 2; i >= 0; i--) {
     if (history[i].shares == null) history[i].shares = history[i + 1].shares;
   }
+  /* A skipped month has no yield, so a comparison points at the last month that paid. */
+  let previousYield = null;
   history.forEach((month, i) => {
     month.perShare = month.shares && !month.skipped ? month.value / month.shares : null;
     month.close = closeAt(closes, month.month);
     month.yield = month.perShare && month.close ? (month.perShare / month.close) * 100 : null;
     const previous = history[i - 1];
     month.change = previous && previous.value ? (month.value / previous.value - 1) * 100 : null;
+    /* Yields compare in percentage points: a 1,20% month against a 1,10% one is +0,10 p.p. */
+    month.dyChange = previousYield != null && month.yield != null ? month.yield - previousYield : null;
+    if (month.yield != null) previousYield = month.yield;
     /* Trades are not itemised in the statement; the share count on each payment is. */
     month.sharesChange = previous && previous.shares != null && month.shares != null
       && month.shares !== previous.shares
@@ -338,6 +343,8 @@ function buildAsset(ticker, own, current) {
 
   const payments = history.filter((m) => !m.skipped);
   const last = payments[payments.length - 1];
+  const firstPaid = payments[0];
+  const firstYield = payments.find((m) => m.yield != null)?.yield ?? null;
   const skipped = history.filter((m) => m.skipped && m.month < last.month).length;
   const gap = monthsBetween(current, last.month);
   const total = payments.reduce((sum, m) => sum + m.value, 0);
@@ -367,6 +374,8 @@ function buildAsset(ticker, own, current) {
     yield: last.yield,
     avgYield: avgPerShare && price ? (avgPerShare / price) * 100 : null,
     change: last.change,
+    dyChange: last.dyChange,
+    dySince: last.yield != null && firstYield != null && last !== firstPaid ? last.yield - firstYield : null,
     moves: history.filter((m) => m.sharesChange),
     paidMonths: payments.length,
     firstMonth: first,
@@ -530,6 +539,14 @@ function signed(value, digits = 1) {
   return `<span class="delta delta--${tone}">${sign}${Math.abs(value).toFixed(digits).replace('.', ',')}%</span>`;
 }
 
+/* Yield differences are percentage points, not percentages of a percentage. */
+function points(value, digits = 2) {
+  if (value == null) return dash;
+  const tone = value > 0.005 ? 'up' : value < -0.005 ? 'down' : 'flat';
+  const sign = value > 0.005 ? '+' : value < -0.005 ? '−' : '';
+  return `<span class="delta delta--${tone}">${sign}${Math.abs(value).toFixed(digits).replace('.', ',')} p.p.</span>`;
+}
+
 const STATE_LABEL = { ok: 'Em dia', miss: 'Falhou', late: 'Atrasado', stop: 'Interrompido', sold: 'Vendido' };
 const STATE_CLASS = {
   ok: 'mark--ok', miss: 'mark--miss', late: 'mark--late', stop: 'mark--stop', sold: 'mark--sold',
@@ -548,25 +565,19 @@ function ratingCell(asset) {
     score != null ? `<b>${score}</b>` : ''}</span>`;
 }
 
-function moveChip(asset) {
-  const move = asset.moves[asset.moves.length - 1];
-  if (!move) return '';
-  const window = `entre ${monthLabel(shiftMonth(move.month, -1))} e ${monthLabel(move.month)}`;
-  return ` <span class="chip" title="${move.sharesChange > 0 ? 'Compra' : 'Venda'} ${window}">${move.sharesChange > 0 ? '+' : '−'}${Math.abs(move.sharesChange)}</span>`;
-}
-
 function sparkline(history) {
   const peak = Math.max(...history.map((m) => m.value));
+  const pitch = history.length > 16 ? 4 : 6;
   const bars = history
     .map((m, i) => {
       if (m.skipped) {
-        return `<rect class="spark__gap" x="${i * 6}" y="0" width="4" height="16" rx="1"><title>${monthLabel(m.month)}: sem pagamento</title></rect>`;
+        return `<rect class="spark__gap" x="${i * pitch}" y="0" width="${pitch - 2}" height="16" rx="1"><title>${monthLabel(m.month)}: sem pagamento</title></rect>`;
       }
       const height = Math.max(2, Math.round((m.value / peak) * 16));
-      return `<rect x="${i * 6}" y="${16 - height}" width="4" height="${height}" rx="1"><title>${monthLabel(m.month)}: ${money(m.value)}</title></rect>`;
+      return `<rect x="${i * pitch}" y="${16 - height}" width="${pitch - 2}" height="${height}" rx="1"><title>${monthLabel(m.month)}: ${money(m.value)}</title></rect>`;
     })
     .join('');
-  return `<svg class="spark" width="${history.length * 6}" height="16" aria-hidden="true">${bars}</svg>`;
+  return `<svg class="spark" width="${history.length * pitch}" height="16" aria-hidden="true">${bars}</svg>`;
 }
 
 /* -------------------------------------------------- rendering */
@@ -586,7 +597,8 @@ const SORTERS = {
   total: (a, b) => b.total - a.total,
   dy: (a, b) => (b.yield ?? -1) - (a.yield ?? -1),
   dyAvg: (a, b) => (b.avgYield ?? -1) - (a.avgYield ?? -1),
-  change: (a, b) => (b.priceChange ?? -Infinity) - (a.priceChange ?? -Infinity),
+  cost: (a, b) => (b.costChange ?? -Infinity) - (a.costChange ?? -Infinity),
+  dyChange: (a, b) => (b.dyChange ?? -Infinity) - (a.dyChange ?? -Infinity),
   status: (a, b) => b.gap - a.gap || b.skipped - a.skipped || b.total - a.total,
   ticker: (a, b) => a.ticker.localeCompare(b.ticker),
 };
@@ -672,17 +684,17 @@ function renderDetail(asset) {
       <tr${m.skipped ? ' class="miss"' : ''}>
         <td>${monthLabel(m.month)}</td>
         <td class="n">${m.skipped ? '<span class="void">não pagou</span>' : money(m.value)}</td>
-        <td class="n">${m.shares ?? '—'}${m.sharesChange ? ` <span class="chip">${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)}</span>` : ''}</td>
+        <td class="n">${m.shares ?? '—'}</td>
         <td class="n">${m.perShare != null ? `R$ ${perShare(m.perShare)}` : dash}</td>
         <td class="n">${m.close != null ? money(m.close) : dash}</td>
         <td class="n">${m.yield != null ? percent(m.yield) : dash}</td>
-        <td class="n">${m.skipped ? dash : signed(m.change)}</td>
+        <td class="n">${m.skipped ? dash : points(m.dyChange)}</td>
       </tr>`)
     .join('');
 
   return `
     <tr class="detail">
-      <td colspan="13">
+      <td colspan="99">
         <div class="detail__box">
           <div class="detail__head">${facts.map((f) => `<span>${f}</span>`).join('')}</div>
           <div class="detail__head">
@@ -707,7 +719,7 @@ function renderDetail(asset) {
                 <th scope="col" class="n">Por cota</th>
                 <th scope="col" class="n">Cotação</th>
                 <th scope="col" class="n">Yield</th>
-                <th scope="col" class="n">vs. anterior</th>
+                <th scope="col" class="n">DY vs. ant.</th>
               </tr>
             </thead>
             <tbody>${rows}</tbody>
@@ -724,13 +736,11 @@ function renderAssets(assets) {
       <th scope="col">Histórico</th>
       <th scope="col" class="n">Cotas</th>
       <th scope="col" class="n">Cotação</th>
-      <th scope="col" class="n">Valorização</th>
-      <th scope="col" class="n">R$/cota</th>
+      <th scope="col" class="n" title="Cotação contra o preço médio de compra">vs. compra</th>
       <th scope="col" class="n">DY mês</th>
+      <th scope="col" class="n" title="Diferença do DY para o mês anterior">DY vs. ant.</th>
       <th scope="col" class="n">DY médio</th>
-      <th scope="col" class="n">vs. mês ant.</th>
       <th scope="col" class="n">Recebido</th>
-      <th scope="col" class="n">Meses</th>
       <th scope="col">Situação</th>
       <th scope="col">Avaliação</th>
     </tr>`;
@@ -742,15 +752,13 @@ function renderAssets(assets) {
         <tr class="row${a.sold ? ' row--sold' : ''}" tabindex="0" role="button" aria-expanded="${open}" data-ticker="${a.ticker}">
           <td class="ticker">${a.ticker}</td>
           <td>${sparkline(a.history)}</td>
-          <td class="n">${a.shares ?? dash}${moveChip(a)}</td>
+          <td class="n">${a.shares ?? dash}</td>
           <td class="n">${a.price != null ? money(a.price) : dash}</td>
-          <td class="n">${signed(a.priceChange)}</td>
-          <td class="n">${a.perShare != null ? `R$ ${perShare(a.perShare)}` : dash}</td>
+          <td class="n">${signed(a.costChange)}</td>
           <td class="n">${a.yield != null ? percent(a.yield) : dash}</td>
+          <td class="n">${points(a.dyChange)}</td>
           <td class="n">${a.avgYield != null ? percent(a.avgYield) : dash}</td>
-          <td class="n">${signed(a.change)}</td>
           <td class="n">${money(a.total)}</td>
-          <td class="n">${a.paidMonths}</td>
           <td>${stateCell(a)}</td>
           <td>${ratingCell(a)}</td>
         </tr>`;
@@ -776,27 +784,36 @@ function renderMonths(assets, months) {
       <th scope="col">Ticker</th>
       ${months.map((m) => `<th scope="col" class="n">${monthLabel(m)}</th>`).join('')}
       <th scope="col" class="n">Total</th>
-      <th scope="col" class="n">vs. mês ant.</th>
-      <th scope="col" class="n">vs. início</th>
+      <th scope="col" class="n">DY vs. ant.</th>
+      <th scope="col" class="n">DY vs. início</th>
       <th scope="col">Situação</th>
     </tr>`;
 
   const totals = months.map((m) => assets.reduce((t, a) => t + (a.history.find((h) => h.month === m)?.value ?? 0), 0));
   const grand = totals.reduce((t, v) => t + v, 0);
+  /* The portfolio yield of a month: what it paid over what it was worth that month. */
+  const yields = months.map((m) => {
+    let paid = 0;
+    let worth = 0;
+    for (const asset of assets) {
+      const entry = asset.history.find((h) => h.month === m);
+      if (!entry || entry.shares == null || entry.close == null) continue;
+      paid += entry.value;
+      worth += entry.shares * entry.close;
+    }
+    return worth ? (paid / worth) * 100 : null;
+  });
+  const priced = yields.filter((v) => v != null);
 
   $('#rows').innerHTML = assets
     .map((a) => {
-      const firstPaid = a.history.find((m) => !m.skipped);
-      const since = firstPaid && firstPaid.value && a.history[a.history.length - 1].value
-        ? (a.history[a.history.length - 1].value / firstPaid.value - 1) * 100
-        : null;
       return `
         <tr class="row" tabindex="0" role="button" aria-expanded="${ui.expanded.has(a.ticker)}" data-ticker="${a.ticker}">
           <td class="ticker">${a.ticker}</td>
           ${months.map((m) => cell(a, m)).join('')}
           <td class="n">${plain(a.total)}</td>
-          <td class="n">${signed(a.change)}</td>
-          <td class="n">${signed(since)}</td>
+          <td class="n">${points(a.dyChange)}</td>
+          <td class="n">${points(a.dySince)}</td>
           <td>${stateCell(a)}</td>
         </tr>` + (ui.expanded.has(a.ticker) ? renderDetail(a) : '');
     })
@@ -822,8 +839,8 @@ function renderMonths(assets, months) {
       <th scope="row">Carteira</th>
       ${totals.map((v) => `<td class="n">${plain(v)}</td>`).join('')}
       <td class="n">${plain(grand)}</td>
-      <td class="n">${signed(totals.length > 1 && totals[totals.length - 2] ? (totals[totals.length - 1] / totals[totals.length - 2] - 1) * 100 : null)}</td>
-      <td class="n">${signed(totals[0] ? (totals[totals.length - 1] / totals[0] - 1) * 100 : null)}</td>
+      <td class="n">${points(priced.length > 1 ? priced[priced.length - 1] - priced[priced.length - 2] : null)}</td>
+      <td class="n">${points(priced.length > 1 ? priced[priced.length - 1] - priced[0] : null)}</td>
       <td></td>
     </tr>`;
 }

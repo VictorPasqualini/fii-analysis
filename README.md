@@ -14,9 +14,10 @@ Per asset:
 
 - Income per share for every month, and the yield that month, measured against the
   closing price of that same month
-- Current price, and how much it moved since the first month in the data
+- Current price against the estimated average purchase price
 - Average yield, annualised yield, and how many months of income pay the position back
-- Change against the previous month and against the first payment
+- Yield against the previous month that paid and against the first one, in percentage
+  points, so a month that paid more on a dearer share does not read as an improvement
 - Payment status: up to date, skipped a month, late, or stopped paying
 - A rating (see below) with the numbers behind it
 - First payment month, and any change in the share count between two payments,
@@ -25,8 +26,8 @@ Per asset:
   including income, and yield on cost; it can be overridden by hand per asset
 
 Per month (matrix view): every ticker against every month in the period, with the
-months a fund skipped marked explicitly, totals per month for the whole portfolio,
-the change against the previous month and against the start, and a row with the net
+months a fund skipped marked explicitly, totals per month for the whole portfolio, the
+yield change against the previous month and against the start, and a row with the net
 cash of the brokerage notes settled in each month.
 
 Portfolio cards: income received, monthly average and median, current month against
@@ -112,7 +113,8 @@ from this document alone. What the report derives instead:
 
 - **Position changes.** Every payment line states the share count it was paid on, so a
   difference between two consecutive payments bounds the trade: a fund paid on 2 shares
-  in July and on 34 in August gained 32 shares between those two months.
+  in July and on 34 in August gained 32 shares between those two months. The share count
+  per month is in the expanded row, and the window is stated there in words.
 - **First payment.** An asset appearing for the first time usually means a recent buy,
   and an asset that stops paying may have been sold rather than have suspended payments.
 - **Net trade cash per month**, from the brokerage notes, in the monthly matrix.
