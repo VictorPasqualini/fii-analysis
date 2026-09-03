@@ -21,24 +21,38 @@ const QUOTE_TTL = 30 * 60 * 1000;
 const FUND_TTL = 7 * 24 * 60 * 60 * 1000;  /* the CVM filings are monthly */
 const STOCK_TTL = 24 * 60 * 60 * 1000;  /* a balance sheet closes once a quarter */
 
+/* Bumped whenever a fetched payload changes shape: a cache filled by an older build
+   answers with fields this one reads differently, and it outlives the build by days. */
+const SCHEMA = 2;
+
 const read = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 };
 const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+/* A cache of what the proxies answered, empty unless it was written by this shape. */
+const cached = (key) => {
+  const box = read(key, null);
+  return box && box.schema === SCHEMA ? box : { at: 0, data: {} };
+};
+const keep = (key, data) => {
+  const box = { schema: SCHEMA, at: Date.now(), data };
+  write(key, box);
+  return box;
+};
 
 let entries = read(STORE.entries, []);
 let trades = read(STORE.trades, []);
 let costs = read(STORE.costs, {});
 let sources = read(STORE.sources, []);
-let quotes = read(STORE.quotes, { at: 0, data: {} });
+let quotes = cached(STORE.quotes);
 /* Which positions were closed: the statement shows the income stop, never the reason. */
 let sold = new Set(read(STORE.sold, []));
 /* Manual segment per ticker, for whatever the name does not reveal. */
 let types = read(STORE.types, {});
 /* What each fund reported to the CVM: size, book value, shareholders, holdings. */
-let funds = read(STORE.funds, { at: 0, data: {} });
+let funds = cached(STORE.funds);
 /* What stands behind a share: sector, size, and the ratios a fund filing has no room for. */
-let stocks = read(STORE.stocks, { at: 0, data: {} });
+let stocks = cached(STORE.stocks);
 const ui = { view: 'asset', kind: 'fii', query: '', sort: 'rating', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
@@ -246,8 +260,7 @@ async function loadQuotes(force) {
   try {
     const response = await fetch(`api/quotes?tickers=${tickers.join(',')}`);
     if (!response.ok) throw new Error(String(response.status));
-    quotes = { at: Date.now(), data: { ...quotes.data, ...(await response.json()) } };
-    write(STORE.quotes, quotes);
+    quotes = keep(STORE.quotes, { ...quotes.data, ...(await response.json()) });
     render();
     const failed = tickers.filter((t) => !quotes.data[t]?.price).length;
     say(failed ? `Cotações atualizadas · ${failed} sem cotação` : 'Cotações atualizadas', 4000);
@@ -268,8 +281,7 @@ async function loadFunds() {
   try {
     const response = await fetch(`api/funds?tickers=${tickers.join(',')}`);
     if (!response.ok) throw new Error(String(response.status));
-    funds = { at: Date.now(), data: { ...funds.data, ...(await response.json()) } };
-    write(STORE.funds, funds);
+    funds = keep(STORE.funds, { ...funds.data, ...(await response.json()) });
     render();
   } catch { /* the report works without the filings, minus the size of each fund */ }
 }
@@ -287,8 +299,7 @@ async function loadStocks() {
   try {
     const response = await fetch(`api/stocks?tickers=${tickers.join(',')}`);
     if (!response.ok) throw new Error(String(response.status));
-    stocks = { at: Date.now(), data: { ...stocks.data, ...(await response.json()) } };
-    write(STORE.stocks, stocks);
+    stocks = keep(STORE.stocks, { ...stocks.data, ...(await response.json()) });
     render();
   } catch { /* dividends and price still rate the share, minus the company */ }
 }
@@ -1020,7 +1031,7 @@ const HOLDING_NAMES = {
 /* Read left to right, from what is lent to what is owned. */
 const MIX_ORDER = ['cri', 'lci', 'divida', 'credito', 'creditorios', 'imoveis', 'sociedades', 'fundos', 'acoes'];
 const holdsLabel = (holds) => Object.entries(holds)
-  .filter(([, share]) => share >= 0.01)
+  .filter(([name, share]) => share >= 0.01 && HOLDING_NAMES[name])
   .sort((a, b) => b[1] - a[1])
   .map(([name, share]) => `${pct(share)} ${HOLDING_NAMES[name]}`)
   .join(' · ');
