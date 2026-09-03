@@ -1,8 +1,10 @@
 # fii-analysis
 
-A single-page tool that turns brokerage account statements (PDF) into a dividend
-report for Brazilian REITs (FIIs) and stocks, and a crypto exchange's spot order
-export into a position and profit report.
+A local tool that turns brokerage account statements (PDF) into a dividend report for
+Brazilian REITs (FIIs) and stocks, and a crypto exchange's spot order export into a
+position and profit report. Two screens, one per kind of document: the statement report
+in [index.html](index.html) and the crypto ledger in [crypto.html](crypto.html), each
+with its own menu.
 
 Documents are parsed in the browser with pdf.js and never leave the machine. The
 only outbound traffic is the list of tickers and pairs, sent by a small local proxy to a
@@ -61,12 +63,13 @@ previous one, yield on the current position, the amount put in at the estimated 
 prices, what the position is worth against that, and the same figure with the income
 added.
 
-Crypto view (from a spot order export, described below): what was put in, what is still
-open at cost and at today's price, the unrealised result on it, the result already
-realised on what was sold, what the exchange rate of the buying currency did to both, and
-the bottom line against the amount put in — followed by one row per asset with quantity,
-average cost, price today and each of those results, and the most recent orders as they
-executed.
+Crypto screen (from a spot order export, described below), on a page of its own with two
+views. **Posições**: what was put in, what is still open at cost and at today's price, the
+unrealised result on it, the result already realised on what was sold, what the exchange
+rate of the buying currency did to both, and the bottom line against the amount put in —
+followed by one row per asset with quantity, average cost, price today and each of those
+results, and the most recent orders as they executed. **Ordens**: the export as it stands,
+every order newest first, executed or canceled.
 
 ## Usage
 
@@ -76,7 +79,11 @@ Put the documents in `pdfs/` and start the server:
 python serve.py
 ```
 
-Open <http://localhost:8000>. Everything in `pdfs/` is read on load, one level of
+Open <http://localhost:8000> for the statements and <http://localhost:8000/crypto.html>
+for the crypto ledger; each screen links to the other. Both run the same script and share
+what was parsed, so a document dropped on either one lands where its content belongs, and
+each screen only fetches what it shows — no fund filings for the ledger, no spot prices
+for the statements. Everything in `pdfs/` is read on load, one level of
 sub-directories included, so documents can be filed per source — `pdfs/broker/`,
 `pdfs/exchange/` — without any configuration. Files can also be dropped on the page or
 picked with **Adicionar extrato**. What a file holds is decided by what matched inside it
@@ -321,7 +328,9 @@ asset that ever appears as the paying side of a trade — a stablecoin, the loca
 is treated as the currency of the book and not as a position in it, however often it is
 bought.
 
-Only filled orders count; a canceled one reserved money and returned it. The filled rows
+Only filled orders count in the position book; a canceled one reserved money and returned
+it, and is listed on the **Ordens** view rather than dropped, because what was tried and
+undone is part of reading the history back. The filled rows
 are replayed in the order they **executed**, not in the order they were placed, and each
 asset is carried at average cost, the same convention as the statements: a buy raises the
 quantity and the total cost, a sell removes quantity at the current unit cost and books
@@ -385,7 +394,8 @@ the exchange-rate share of the result rather than mixed into it.
 
 ## Files
 
-- [index.html](index.html) — page structure
+- [index.html](index.html) — statement report page
+- [crypto.html](crypto.html) — crypto ledger page
 - [style.css](style.css) — styling
 - [app.js](app.js) — PDF parsing, metrics, rendering
 - [serve.py](serve.py) — static server, quote proxy, regulator filings, company figures

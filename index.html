@@ -7,10 +7,14 @@
 <title>Proventos</title>
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-page="report">
 <header class="bar">
   <div class="bar__id">
     <span class="bar__title">Proventos</span>
+    <nav class="tabs" aria-label="Seções">
+      <a href="index.html" aria-current="page">Extratos</a>
+      <a href="crypto.html">Cripto</a>
+    </nav>
     <span class="bar__meta" id="period"></span>
   </div>
   <div class="bar__tools">
@@ -29,8 +33,9 @@
     <h1>Nenhum extrato carregado</h1>
     <p>
       Coloque os PDFs em <code>pdfs/</code> — em subpastas por corretora, se preferir — e
-      recarregue a página, ou arraste os arquivos para cá. Extrato de proventos e relatório
-      de ordens spot são reconhecidos pelo conteúdo. A leitura acontece no navegador.
+      recarregue a página, ou arraste os arquivos para cá. A leitura acontece no navegador.
+      Relatório de ordens spot é reconhecido pelo conteúdo e aparece em
+      <a href="crypto.html">Cripto</a>.
     </p>
   </section>
 
@@ -42,7 +47,6 @@
         <button type="button" data-view="asset" class="is-on">Por ativo</button>
         <button type="button" data-view="month">Por mês</button>
         <button type="button" data-view="analysis">Análise</button>
-        <button type="button" data-view="crypto">Cripto</button>
       </div>
       <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
         <button type="button" data-kind="fii" class="is-on">FIIs</button>
@@ -77,8 +81,6 @@
 
     <section class="analysis" id="analysis" hidden></section>
 
-    <section class="crypto" id="crypto" hidden></section>
-
     <footer class="foot">
       <p>
         Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
@@ -100,11 +102,9 @@
         P/L, P/VP, payout, retorno sobre o patrimônio, margem e dívida — e a frequência de
         pagamento vem dos dividendos declarados: quem paga por trimestre não é cobrado por
         um mês sem provento. A aba <b>Análise</b> explica peso por peso como a nota sai e
-        mostra, ativo por ativo, o que cada sinal lê. A aba <b>Cripto</b> lê o relatório de
-        ordens spot da corretora e refaz cada posição por preço médio, na ordem em que as
-        ordens executaram: o que ainda está em aberto, o que já foi realizado e quanto o
-        câmbio da moeda de compra pesou no resultado. Taxa de ordem, depósito, saque e
-        conversão não constam desse relatório, então o saldo em moeda não é reconstruído.
+        mostra, ativo por ativo, o que cada sinal lê. Ordem de cripto não entra em nada
+        disso: o relatório de ordens spot tem tela própria em
+        <a href="crypto.html">Cripto</a>.
       </p>
       <details>
         <summary id="sources">Extratos</summary>

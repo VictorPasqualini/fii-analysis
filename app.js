@@ -1,7 +1,11 @@
 /*
- * Reads brokerage statements (PDF) in the browser and reports income per ticker.
- * Statements are parsed locally with pdf.js; prices come from the quote proxy in
- * serve.py. Nothing but the ticker list ever leaves the machine.
+ * Reads brokerage statements and exchange order exports (PDF) in the browser: income per
+ * ticker on one screen, the crypto ledger on the other. Documents are parsed locally with
+ * pdf.js; prices come from the proxy in serve.py. Nothing but the ticker list ever leaves
+ * the machine.
+ *
+ * Both screens run this same file and share what was parsed, so a document dropped on
+ * either one lands where its content belongs. The page says which screen it is.
  */
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -59,7 +63,11 @@ let stocks = cached(STORE.stocks);
 /* Spot orders from an exchange export, and the current price of every pair they name. */
 let orders = read(STORE.orders, []);
 let coins = cached(STORE.coins);
-const ui = { view: 'asset', kind: 'fii', query: '', sort: 'rating', expanded: new Set() };
+const PAGE = document.body.dataset.page;
+const ui = {
+  view: PAGE === 'crypto' ? 'positions' : 'asset',
+  kind: 'fii', query: '', sort: 'rating', expanded: new Set(),
+};
 
 /* -------------------------------------------------- parsing */
 
@@ -229,21 +237,25 @@ async function ingest(name, data) {
   write(STORE.trades, trades);
   write(STORE.orders, orders);
   write(STORE.sources, sources);
-  return fresh.length + freshOrders.length;
+  return { income: fresh.length, orders: freshOrders.length };
 }
+
+/* Both screens read the same files, and each reports what it can actually show. */
+const READING = PAGE === 'crypto'
+  ? { count: (added) => added.orders, one: 'ordem nova', many: 'ordens novas', none: 'Nenhuma ordem nova' }
+  : { count: (added) => added.income, one: 'lançamento novo', many: 'lançamentos novos', none: 'Nenhum lançamento novo' };
+const readingLabel = (count) => `${count} ${count === 1 ? READING.one : READING.many}`;
 
 async function ingestFiles(files) {
   let added = 0;
   for (const file of files) {
     if (!/\.pdf$/i.test(file.name)) continue;
     say(`Lendo ${file.name}…`);
-    added += await ingest(file.name, new Uint8Array(await file.arrayBuffer()));
+    added += READING.count(await ingest(file.name, new Uint8Array(await file.arrayBuffer())));
   }
   render();
-  say(added ? `${added} lançamentos adicionados` : 'Nenhum lançamento novo', 4000);
-  loadQuotes();
-  loadStocks();
-  loadCoins();
+  say(added ? readingLabel(added) : READING.none, 4000);
+  priceAll();
 }
 
 /*
@@ -279,9 +291,11 @@ async function ingestFolder() {
     say(`Lendo ${name}…`);
     const response = await fetch(url);
     if (!response.ok) continue;
-    added += await ingest(name, new Uint8Array(await response.arrayBuffer()));
+    added += READING.count(await ingest(name, new Uint8Array(await response.arrayBuffer())));
   }
-  if (added) { render(); say(`${added} lançamentos adicionados`, 4000); }
+  render();
+  if (added) say(readingLabel(added), 4000);
+  else say('');
 }
 
 /* -------------------------------------------------- quotes */
@@ -1864,6 +1878,13 @@ function renderCrypto() {
       ? `${plainSigned(outcome / book.entered * 100)} sobre o aportado`
       : 'moeda e cripto somadas']);
 
+  $('#crypto').innerHTML = `<div class="tiles">${tiles.map(tile).join('')}</div>${
+    ui.view === 'orders' ? orderSheet(book) : positionSheet(book)}`;
+}
+
+/* What the orders add up to, position by position, priced in the currency that bought
+   them: the tiles above already carry the conversion. */
+function positionSheet(book) {
   const rows = book.positions.map((position) => `
     <tr>
       <td class="ticker">${position.asset}</td>
@@ -1882,19 +1903,9 @@ function renderCrypto() {
       <td>${dayLabel(position.until)}</td>
     </tr>`).join('');
 
-  const recent = book.recent.map((order) => `
-    <tr>
-      <td>${dayLabel(order.at.slice(0, 10))}</td>
-      <td class="ticker">${order.pair}</td>
-      <td><span class="delta delta--${order.side === 'BUY' ? 'up' : 'down'}">${
-        order.side === 'BUY' ? 'compra' : 'venda'}</span></td>
-      <td class="n">${amount(order.qty)}</td>
-      <td class="n">${quoted(order.price)}</td>
-      <td class="n">${plain(order.total)}</td>
-    </tr>`).join('');
+  const recent = book.recent.map((order) => orderRow(order)).join('');
 
-  $('#crypto').innerHTML = `
-    <div class="tiles">${tiles.map(tile).join('')}</div>
+  return `
     <h2 class="cards__title">
       Posições
       <span>${book.trades} ordens executadas · valores em ${book.money}</span>
@@ -1970,32 +1981,77 @@ function renderCrypto() {
     </div>`;
 }
 
+/* A canceled order filled nothing, so it has no price and no total to state. It is listed
+   anyway, on the orders screen: what was tried and undone is part of the history. */
+const ORDER_STATES = { FILLED: 'executada', CANCELED: 'cancelada', EXPIRED: 'expirada' };
+const orderState = (status) =>
+  ORDER_STATES[status] ?? status.toLowerCase().replace(/_/g, ' ');
+
+const orderRow = (order, full) => `
+  <tr>
+    <td>${dayLabel(order.at.slice(0, 10))}</td>
+    <td class="ticker">${order.pair}</td>
+    <td><span class="delta delta--${order.side === 'BUY' ? 'up' : 'down'}">${
+      order.side === 'BUY' ? 'compra' : 'venda'}</span></td>
+    ${full ? `<td><span class="mark mark--${order.status === 'FILLED' ? 'ok' : 'sold'}">${
+      orderState(order.status)}</span></td>` : ''}
+    <td class="n">${order.qty > 0 ? amount(order.qty) : dash}</td>
+    <td class="n">${order.price > 0 ? quoted(order.price) : dash}</td>
+    <td class="n">${order.total > 0 ? plain(order.total) : dash}</td>
+    ${full ? `<td>${order.money}</td>` : ''}
+  </tr>`;
+
+/* The export as it stands: every order, executed or not, newest first. */
+function orderSheet(book) {
+  const rows = orders
+    .slice()
+    .sort((a, b) => b.at.localeCompare(a.at))
+    .map((order) => orderRow(order, true))
+    .join('');
+
+  return `
+    <h2 class="cards__title">
+      Ordens
+      <span>${orders.length} no relatório · ${book.trades} executadas · ${
+        book.canceled} canceladas</span>
+    </h2>
+    <div class="sheet">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Data</th>
+            <th scope="col">Par</th>
+            <th scope="col">Lado</th>
+            <th scope="col">Situação</th>
+            <th scope="col" class="n">Quantidade</th>
+            <th scope="col" class="n">Preço</th>
+            <th scope="col" class="n">Total</th>
+            <th scope="col">Moeda</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
 function render() {
-  const statements = entries.length > 0;
-  const traded = orders.length > 0;
-  $('#blank').hidden = statements || traded;
-  $('#report').hidden = !(statements || traded);
+  /* Each screen has its own documents: statements here, executed orders there. */
+  const loaded = PAGE === 'crypto' ? orders.length > 0 : entries.length > 0;
+  $('#blank').hidden = loaded;
+  $('#report').hidden = !loaded;
   $('#sources').textContent = `Arquivos (${sources.length})`;
   $('#sourceList').innerHTML = sources
     .map((s) => `<li>${escapeHtml(s.name)} · ${s.count} linhas</li>`)
     .join('');
-  if (!statements && !traded) { $('#period').textContent = ''; return; }
+  if (!loaded) { $('#period').textContent = ''; return; }
 
-  /* A view with nothing behind it is not offered, and never left selected. */
-  const offered = { asset: statements, month: statements, analysis: statements, crypto: traded };
-  const views = [...$('#views').children];
-  views.forEach((button) => { button.hidden = !offered[button.dataset.view]; });
-  if (!offered[ui.view]) ui.view = statements ? 'asset' : 'crypto';
-  views.forEach((button) => button.classList.toggle('is-on', button.dataset.view === ui.view));
+  [...$('#views').children]
+    .forEach((button) => button.classList.toggle('is-on', button.dataset.view === ui.view));
+  if (PAGE === 'crypto') { renderCrypto(); return; }
 
-  const crypto = ui.view === 'crypto';
   const explained = ui.view === 'analysis';
-  $('#sheet').hidden = crypto || explained;
+  $('#sheet').hidden = explained;
   $('#analysis').hidden = !explained;
-  $('#crypto').hidden = !crypto;
-  /* The statement controls have nothing to filter, sort or add up in the crypto ledger. */
-  ['#summary', '#kinds', '#query', '#sorting'].forEach((id) => { $(id).hidden = crypto; });
-  if (crypto) { renderCrypto(); return; }
 
   const { assets, months, current } = summarise();
   $('#period').textContent = `${monthLabel(months[0])} – ${monthLabel(current)}`;
@@ -2014,20 +2070,23 @@ function render() {
 
 /* -------------------------------------------------- events */
 
+/* One file, two pages: a control the current one does not carry simply has no listener. */
+const on = (selector, event, handler) => $(selector)?.addEventListener(event, handler);
+
 function toggle(ticker) {
   if (ui.expanded.has(ticker)) ui.expanded.delete(ticker);
   else ui.expanded.add(ticker);
   render();
 }
 
-$('#file').addEventListener('change', (event) => {
+on('#file', 'change', (event) => {
   ingestFiles([...event.target.files]);
   event.target.value = '';
 });
 
-$('#refresh').addEventListener('click', () => { loadQuotes(true); loadCoins(true); });
+on('#refresh', 'click', () => priceAll(true));
 
-$('#reset').addEventListener('click', () => {
+on('#reset', 'click', () => {
   if (!confirm('Apagar os lançamentos salvos neste navegador?')) return;
   entries = [];
   trades = [];
@@ -2040,13 +2099,13 @@ $('#reset').addEventListener('click', () => {
   render();
 });
 
-$('#rows').addEventListener('click', (event) => {
+on('#rows', 'click', (event) => {
   if (event.target.matches('input')) return;
   const row = event.target.closest('.row');
   if (row) toggle(row.dataset.ticker);
 });
 
-$('#rows').addEventListener('keydown', (event) => {
+on('#rows', 'keydown', (event) => {
   if (event.key !== 'Enter' && event.key !== ' ') return;
   const row = event.target.closest('.row');
   if (!row || event.target.matches('input')) return;
@@ -2054,7 +2113,7 @@ $('#rows').addEventListener('keydown', (event) => {
   toggle(row.dataset.ticker);
 });
 
-$('#rows').addEventListener('change', (event) => {
+on('#rows', 'change', (event) => {
   const closed = event.target.dataset.sold;
   if (closed) {
     if (event.target.checked) sold.add(closed);
@@ -2073,14 +2132,14 @@ $('#rows').addEventListener('change', (event) => {
   render();
 });
 
-$('#views').addEventListener('click', (event) => {
+on('#views', 'click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
   ui.view = button.dataset.view;
   render();
 });
 
-$('#kinds').addEventListener('click', (event) => {
+on('#kinds', 'click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
   ui.kind = button.dataset.kind;
@@ -2088,8 +2147,8 @@ $('#kinds').addEventListener('click', (event) => {
   render();
 });
 
-$('#query').addEventListener('input', (event) => { ui.query = event.target.value.trim(); render(); });
-$('#sort').addEventListener('change', (event) => { ui.sort = event.target.value; render(); });
+on('#query', 'input', (event) => { ui.query = event.target.value.trim(); render(); });
+on('#sort', 'change', (event) => { ui.sort = event.target.value; render(); });
 
 let dragDepth = 0;
 addEventListener('dragenter', (event) => {
@@ -2106,11 +2165,15 @@ addEventListener('drop', (event) => {
   ingestFiles([...event.dataTransfer.files]);
 });
 
+/* Only what the current screen shows is fetched: the crypto ledger has no use for a
+   fund filing, and the statements have none for a spot price. */
+function priceAll(force) {
+  return PAGE === 'crypto'
+    ? loadCoins(force)
+    : Promise.all([loadQuotes(force), loadFunds(), loadStocks()]);
+}
+
 render();
-loadQuotes();
-loadFunds();
-loadStocks();
-loadCoins();
-Promise.all([loadSold(), loadTypes()]).then(render);
-ingestFolder()
-  .then(() => Promise.all([loadQuotes(), loadFunds(), loadStocks(), loadCoins()]));
+priceAll();
+if (PAGE !== 'crypto') Promise.all([loadSold(), loadTypes()]).then(render);
+ingestFolder().then(() => priceAll());

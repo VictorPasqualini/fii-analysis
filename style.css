@@ -63,6 +63,11 @@ code { font: 12px/1 var(--mono); background: var(--line-2); padding: 1px 5px; bo
 .bar__id { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .bar__title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
 .bar__meta { color: var(--ink-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The two screens of the app: statements on one, the exchange ledger on the other. */
+.tabs { display: flex; align-self: center; gap: 2px; }
+.tabs a { padding: 4px 9px; border-radius: 4px; color: var(--ink-3); font-size: 12px; text-decoration: none; }
+.tabs a:hover { background: var(--line-2); color: var(--ink-2); }
+.tabs a[aria-current=page] { background: var(--line-2); color: var(--ink); font-weight: 600; }
 .bar__tools { display: flex; align-items: center; gap: 8px; }
 .hint { color: var(--ink-3); font-size: 12px; }
 
