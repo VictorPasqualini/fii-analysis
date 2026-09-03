@@ -5,8 +5,9 @@ report for Brazilian REITs (FIIs) and stocks.
 
 Statements are parsed in the browser with pdf.js and never leave the machine. The
 only outbound traffic is the ticker list, sent by a small local proxy to a public
-quote API so prices and monthly closes can be filled in automatically. No build
-step, no database, no API key.
+quote API so prices and monthly closes can be filled in automatically, and to the
+Brazilian securities regulator's open data, for the monthly report every fund files.
+No build step, no database, no API key.
 
 ## What it shows
 
@@ -26,6 +27,8 @@ Per asset:
   including income, and yield on cost; it can be overridden by hand per asset
 - The fund type (see below), sortable, so paper, brick, agribusiness and fund-of-funds
   positions can be read apart
+- Net assets, book value per share, price to book, and the number of shareholders, as
+  filed with the regulator, along with the mix the fund declares it holds
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio, the
@@ -48,10 +51,11 @@ python serve.py
 Open <http://localhost:8000>. Everything in `pdfs/` is read on load; files can also
 be dropped on the page or picked with **Adicionar extrato**.
 
-`serve.py` serves the page and exposes `/api/quotes?tickers=A,B,C`, which fetches
-the current price and 5 years of monthly closes per ticker, caching responses in
-`.cache/` for 30 minutes. Plain `python -m http.server` also works, but without
-prices every yield column stays empty.
+`serve.py` serves the page and exposes two endpoints, both caching to `.cache/`:
+`/api/quotes?tickers=A,B,C` fetches the current price and 5 years of monthly closes
+per ticker (30 minutes), and `/api/funds?tickers=A,B,C` answers with the filings
+described below (7 days, as the reports are monthly). Plain `python -m http.server`
+also works, but without prices every yield column stays empty.
 
 Parsed entries stay in `localStorage`, so statements from different periods can be
 added over time to build a longer history. Duplicates are detected by content and
@@ -87,10 +91,11 @@ Each asset gets a score from 0 to 100 and one of four labels — *Reforçar*, *M
 
 | Component | Weight (REIT / stock) | Measures |
 | --- | --- | --- |
-| Regularity | 35% / — | months paid, skips, months since the last payment |
-| Income | 30% / 45% | average monthly yield |
-| Trend | 20% / 25% | last payment per share against the average of the earlier ones |
-| Entry | 15% / 30% | price change since the first month in the data |
+| Regularity | 30% / — | months paid, skips, months since the last payment |
+| Income | 25% / 45% | average monthly yield |
+| Trend | 17% / 25% | last payment per share against the average of the earlier ones |
+| Entry | 13% / 30% | price change since the first month in the data |
+| Size | 15% / — | net assets filed with the regulator, on a log scale |
 
 Income and entry are scored half against a fixed band and half against the rest of the
 portfolio. The band alone flattens the ranking — Brazilian REITs cluster around 1% a
@@ -98,14 +103,23 @@ month, and a market-wide drop makes every entry look cheap — while a pure rank
 always crown someone no matter how weak the whole set is. Regularity only counts for
 REITs; a stock paying twice a year is not misbehaving, so its weight moves to income.
 
-Two corrections apply after the weighted sum: a yield far above the pack costs 10 points,
-because it is usually capital coming back rather than income, and an asset that is late or
-has stopped paying is capped at 45. Fewer than three priced payments produces no score at
-all.
+A component with nothing behind it — no filing for the fund, no payment schedule to keep —
+hands its weight to the others instead of scoring zero, so a missing report lowers
+confidence in the score without lowering the score itself.
 
-The rating reads an income stream, not a company. Nothing in a bank statement describes
-vacancy, leverage, debt, contract duration or results, and a few months of history is a
-small sample. It ranks what is in the data; it is not investment advice.
+Four corrections apply after the weighted sum. A yield far above the pack costs 10 points,
+because it is usually capital coming back rather than income. An asset that is late or has
+stopped paying is capped at 45. A fund with less than R$ 100 million in net assets is
+capped at 65: a single default, vacancy or lawsuit moves a fund that size, its shares
+trade thinly, and its fixed costs are divided among fewer of them. A fund trading below
+70% of its book value is capped at 65 as well — the price is the market disagreeing with
+the portfolio the fund reported, and that disagreement is usually about credit. Fewer than
+three priced payments produces no score at all.
+
+The rating reads an income stream and the size of the fund behind it, not a company.
+Nothing in a bank statement or a monthly filing describes vacancy, leverage, contract
+duration or the quality of a specific loan, and a few months of history is a small sample.
+It ranks what is in the data; it is not investment advice.
 
 ## Fund type
 
@@ -129,6 +143,25 @@ nothing about the portfolio behind it. Two escape hatches: add a rule for wordin
 repeats across funds, or write the exceptions into `types.json` in the project root
 (`{"ABCD11": "Papel"}`, ignored by git), which overrides everything else. Stocks are
 labelled *Ação* and skip the classification entirely.
+
+## Fund size and balance sheet
+
+Every Brazilian REIT files a monthly report with the CVM, the securities regulator, and
+those reports are published as open data. `/api/funds` downloads two of those datasets —
+the yearly REIT archive and the monthly agribusiness one — keeps the newest filing per
+fund, and returns net assets, book value per share, the number of shareholders and a
+breakdown of the assets into property, paper and shares of other funds.
+
+Filings carry no ticker, so they are joined on the ISIN: MXRF11 files under
+`BRMXRFCTF008`, and characters three to six are the ticker's root. A renamed fund keeps
+its old ISIN on file, which breaks that join; the name is then compared with the one the
+quote endpoint returns, and the filing is accepted only when a single fund wins clearly,
+because families of near-identically named funds are common. A fund matched by neither
+simply has no filing, and its size drops out of the rating.
+
+The declared mix is shown for information and does not set the fund type. A REIT that owns
+its buildings through wholly-owned subsidiary funds reports them as shares of funds, not as
+property, so the balance sheet would label several brick funds as funds of funds.
 
 ## Positions, buys and sells
 
@@ -175,13 +208,18 @@ a rule, as described above.
   not know simply shows no price, and no name to classify it by either.
 - The fund type is read off a name, not off a portfolio report, so a fund whose name
   does not describe what it holds needs an entry in `types.json`.
+- Filings are monthly and published with a lag of weeks, so net assets and book value
+  describe a month that has already closed, against a price from today.
+- Book value is what the fund reports its assets to be worth. A credit fund that has not
+  yet written down a defaulted loan reports it at face value, which is exactly the case
+  where price to book looks most attractive.
 
 ## Files
 
 - [index.html](index.html) — page structure
 - [style.css](style.css) — styling
 - [app.js](app.js) — PDF parsing, metrics, rendering
-- [serve.py](serve.py) — static server and quote proxy
+- [serve.py](serve.py) — static server, quote proxy and regulator filings
 - `pdfs/` — local folder for statements, ignored by git
 - `sold.json` — optional list of closed positions, ignored by git
 - `types.json` — optional per-ticker fund type overrides, ignored by git

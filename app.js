@@ -14,8 +14,10 @@ const STORE = {
   quotes: 'proventos.quotes',
   sold: 'proventos.sold',
   types: 'proventos.types',
+  funds: 'proventos.funds',
 };
 const QUOTE_TTL = 30 * 60 * 1000;
+const FUND_TTL = 7 * 24 * 60 * 60 * 1000;  /* the CVM filings are monthly */
 
 const read = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -31,6 +33,8 @@ let quotes = read(STORE.quotes, { at: 0, data: {} });
 let sold = new Set(read(STORE.sold, []));
 /* Manual segment per ticker, for whatever the name does not reveal. */
 let types = read(STORE.types, {});
+/* What each fund reported to the CVM: size, book value, shareholders, holdings. */
+let funds = read(STORE.funds, { at: 0, data: {} });
 const ui = { view: 'asset', kind: 'fii', query: '', sort: 'total', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
@@ -247,6 +251,24 @@ async function loadQuotes(force) {
   }
 }
 
+/* The statement prices a fund; only its filing says how big and how solid it is. */
+async function loadFunds() {
+  const tickers = [...new Set(entries.map((e) => e.ticker))].filter((t) => /11$/.test(t));
+  if (!tickers.length) return;
+
+  const stale = Date.now() - funds.at > FUND_TTL;
+  const missing = tickers.filter((t) => !funds.data[t]);
+  if (!stale && !missing.length) return;
+
+  try {
+    const response = await fetch(`api/funds?tickers=${tickers.join(',')}`);
+    if (!response.ok) throw new Error(String(response.status));
+    funds = { at: Date.now(), data: { ...funds.data, ...(await response.json()) } };
+    write(STORE.funds, funds);
+    render();
+  } catch { /* the report works without the filings, minus the size of each fund */ }
+}
+
 /* -------------------------------------------------- model */
 
 const monthOf = (date) => date.slice(0, 7);
@@ -338,6 +360,7 @@ function estimateBasis(history, closes) {
 
 function buildAsset(ticker, own, current) {
   const quote = quotes.data[ticker] || {};
+  const fund = funds.data[ticker] || {};
   const closes = quote.closes || {};
   const price = quote.price ?? null;
 
@@ -404,6 +427,12 @@ function buildAsset(ticker, own, current) {
     class: /11$/.test(ticker) ? 'fii' : 'acao',
     name: quote.name ?? null,
     segment: /11$/.test(ticker) ? segmentOf(ticker, quote) : 'Ação',
+    netWorth: fund.netWorth ?? null,
+    bookValue: fund.bookValue ?? null,
+    holders: fund.holders ?? null,
+    holds: fund.holds ?? null,
+    filedAt: fund.month ?? null,
+    priceToBook: price != null && fund.bookValue ? price / fund.bookValue : null,
     price,
     close: last.close,
     shares: last.shares,
@@ -451,9 +480,11 @@ function buildAsset(ticker, own, current) {
  * paying twice a year is normal; regularity's weight moves to the income level.
  */
 const RATING = {
-  fii: { regular: 0.35, income: 0.30, trend: 0.20, entry: 0.15, band: [0.70, 1.40], high: 1.60 },
-  acao: { regular: 0, income: 0.45, trend: 0.25, entry: 0.30, band: [0.20, 0.80], high: 1.20 },
+  fii: { regular: 0.30, income: 0.25, trend: 0.17, entry: 0.13, size: 0.15, band: [0.70, 1.40], high: 1.60 },
+  acao: { regular: 0, income: 0.45, trend: 0.25, entry: 0.30, size: 0, band: [0.20, 0.80], high: 1.20 },
 };
+const SMALL_FUND = 100e6;
+const DEEP_DISCOUNT = 0.7;
 const GRADES = [
   { from: 70, label: 'Reforçar', tone: 'ok' },
   { from: 52, label: 'Manter', tone: 'hold' },
@@ -474,6 +505,9 @@ function rankOf(values, value) {
 function scorable(asset) {
   return !asset.sold && asset.history.filter((m) => !m.skipped && m.perShare != null).length >= 3 && asset.avgYield != null;
 }
+
+/* Net assets on a log scale: R$50 mi is a fund that a single default moves, R$2 bi is not. */
+const sizeScore = (netWorth) => clamp01((Math.log10(netWorth) - 7.7) / 1.6);
 
 function trendOf(asset) {
   const paid = asset.history.filter((m) => !m.skipped && m.perShare != null);
@@ -516,9 +550,13 @@ function rate(asset, portfolio) {
     entry: (clamp01(0.5 - (asset.priceChange ?? 0) / 20)
       + rankOf(peers.map((a) => -(a.priceChange ?? 0)), -(asset.priceChange ?? 0))) / 2,
   };
+  if (asset.netWorth) parts.size = sizeScore(asset.netWorth);
 
-  const weight = rule.regular ? rule : { ...rule, income: rule.income + rule.regular };
-  let score = Math.round(100 * Object.keys(parts).reduce((sum, key) => sum + parts[key] * weight[key], 0));
+  /* A part with nothing behind it — no filing, no payment schedule to keep — hands
+     its weight to the rest instead of scoring zero. */
+  const weighed = Object.keys(parts).filter((key) => rule[key] > 0);
+  const total = weighed.reduce((sum, key) => sum + rule[key], 0);
+  let score = Math.round(100 * weighed.reduce((sum, key) => sum + parts[key] * rule[key], 0) / total);
 
   const notes = [
     `Pagou ${paid.length} de ${asset.history.length} ${asset.history.length === 1 ? 'mês' : 'meses'}${asset.skipped ? ` · ${asset.skipped} sem pagamento` : ''}`,
@@ -526,6 +564,16 @@ function rate(asset, portfolio) {
     `Rendimento por cota ${signed((trend - 1) * 100)} contra a média anterior`,
     `Cotação ${signed(asset.priceChange)} desde ${monthLabel(asset.firstMonth)}`,
   ];
+
+  if (asset.netWorth) {
+    notes.push(`Patrimônio líquido ${compact(asset.netWorth)}${asset.holders ? ` · ${asset.holders.toLocaleString('pt-BR')} cotistas` : ''} em ${monthLabel(asset.filedAt)}`);
+  } else if (asset.class === 'fii') {
+    notes.push('Sem informe da CVM: o porte do fundo ficou fora da nota');
+  }
+  if (asset.holds) notes.push(`Carteira declarada: ${holdsLabel(asset.holds)}`);
+  if (asset.priceToBook) {
+    notes.push(`Negocia a ${asset.priceToBook.toFixed(2).replace('.', ',')} do valor patrimonial de ${money(asset.bookValue)} por cota`);
+  }
 
   /* A yield this far above the pack is usually capital coming back, not income. */
   if (asset.avgYield > rule.high) {
@@ -535,6 +583,17 @@ function rate(asset, portfolio) {
   if (asset.state !== 'ok') {
     score = Math.min(score, 45);
     notes.push('Pagamento fora do padrão: confirmar se houve venda ou suspensão');
+  }
+  /* A fund this small is one default or one lawsuit away from being another fund. */
+  if (asset.netWorth && asset.netWorth < SMALL_FUND) {
+    score = Math.min(score, 65);
+    notes.push('Patrimônio pequeno: menos liquidez, mais concentração e custo fixo maior por cota');
+  }
+  /* Book value is what the fund says its assets are worth; a price this far below it
+     is the market saying the paper will not be paid in full. */
+  if (asset.priceToBook && asset.priceToBook < DEEP_DISCOUNT) {
+    score = Math.min(score, 65);
+    notes.push('Cotação bem abaixo do valor patrimonial: o mercado desconta a carteira declarada');
   }
   if (paid.length < 6) notes.push('Histórico curto: a nota melhora com mais extratos');
 
@@ -572,6 +631,18 @@ const percent = (v) => `${v.toFixed(2).replace('.', ',')}%`;
 const monthLabel = (m) => `${MONTH_NAMES[Number(m.slice(5, 7)) - 1]}/${m.slice(2, 4)}`;
 const dash = '<span class="void">—</span>';
 const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/* Net assets run to billions; the exact reais of a fund's size say nothing here. */
+const compact = (v) => (v >= 1e9 ? `R$ ${(v / 1e9).toFixed(1).replace('.', ',')} bi`
+  : v >= 1e6 ? `R$ ${Math.round(v / 1e6)} mi`
+    : money(v));
+
+const HOLDING_NAMES = { papel: 'papel', imoveis: 'imóveis', fundos: 'cotas de fundos' };
+const holdsLabel = (holds) => Object.entries(holds)
+  .filter(([, share]) => share >= 0.01)
+  .sort((a, b) => b[1] - a[1])
+  .map(([name, share]) => `${Math.round(share * 100)}% ${HOLDING_NAMES[name]}`)
+  .join(' · ');
 
 function signed(value, digits = 1) {
   if (value == null) return dash;
@@ -643,6 +714,7 @@ const SORTERS = {
   status: (a, b) => b.gap - a.gap || b.skipped - a.skipped || b.total - a.total,
   ticker: (a, b) => a.ticker.localeCompare(b.ticker),
   segment: (a, b) => (a.segment ?? 'zz').localeCompare(b.segment ?? 'zz') || b.total - a.total,
+  size: (a, b) => (b.netWorth ?? -Infinity) - (a.netWorth ?? -Infinity),
 };
 
 function renderSummary(assets, months, current) {
@@ -705,6 +777,9 @@ function renderDetail(asset) {
     asset.position ? `Retorno da posição em <b>${Math.round(asset.position / asset.average)} meses</b>` : null,
     `Primeiro pagamento <b>${monthLabel(asset.firstMonth)}</b>`,
     asset.name ? `${asset.segment ? `<b>${asset.segment}</b> · ` : ''}${escapeHtml(asset.name)}` : null,
+    asset.netWorth ? `Patrimônio líquido <b>${compact(asset.netWorth)}</b>${asset.holders ? ` · ${asset.holders.toLocaleString('pt-BR')} cotistas` : ''} <span class="est" title="Informe mensal entregue à CVM">${monthLabel(asset.filedAt)}</span>` : null,
+    asset.priceToBook ? `Valor patrimonial <b>${money(asset.bookValue)}</b> por cota · P/VP <b>${asset.priceToBook.toFixed(2).replace('.', ',')}</b>` : null,
+    asset.holds ? `Carteira <b>${holdsLabel(asset.holds)}</b>` : null,
     ...asset.moves.map((m) => `Posição <b>${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)} cotas</b> entre ${monthLabel(shiftMonth(m.month, -1))} e ${monthLabel(m.month)}`),
   ].filter(Boolean);
 
@@ -1015,5 +1090,6 @@ addEventListener('drop', (event) => {
 
 render();
 loadQuotes();
+loadFunds();
 Promise.all([loadSold(), loadTypes()]).then(render);
-ingestFolder().then(() => loadQuotes());
+ingestFolder().then(() => Promise.all([loadQuotes(), loadFunds()]));

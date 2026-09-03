@@ -57,6 +57,7 @@
           <option value="dyChange">DY vs. anterior</option>
           <option value="status">Situação</option>
           <option value="segment">Tipo</option>
+          <option value="size">Patrimônio</option>
           <option value="ticker">Ticker</option>
         </select>
       </label>
@@ -81,7 +82,9 @@
         extrato: marque <b>Posição vendida</b> na linha expandida, ou liste os tickers em
         <code>sold.json</code>. O tipo (papel, tijolo, agro, FoF) vem do nome do fundo e do
         setor informado pela API; o que não for reconhecido fica sem classificação e pode ser
-        definido em <code>types.json</code>.
+        definido em <code>types.json</code>. Patrimônio líquido, valor patrimonial da cota,
+        número de cotistas e a carteira declarada vêm do informe mensal que cada fundo entrega
+        à CVM — o porte entra na nota, e fundo com menos de R$ 100 milhões é limitado nela.
       </p>
       <details>
         <summary id="sources">Extratos</summary>
