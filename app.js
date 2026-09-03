@@ -12,6 +12,7 @@ const STORE = {
   costs: 'proventos.costs',
   sources: 'proventos.sources',
   quotes: 'proventos.quotes',
+  sold: 'proventos.sold',
 };
 const QUOTE_TTL = 30 * 60 * 1000;
 
@@ -25,6 +26,8 @@ let trades = read(STORE.trades, []);
 let costs = read(STORE.costs, {});
 let sources = read(STORE.sources, []);
 let quotes = read(STORE.quotes, { at: 0, data: {} });
+/* Which positions were closed: the statement shows the income stop, never the reason. */
+let sold = new Set(read(STORE.sold, []));
 const ui = { view: 'asset', kind: 'fii', query: '', sort: 'total', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
@@ -192,6 +195,22 @@ async function ingestFolder() {
 
 /* -------------------------------------------------- quotes */
 
+/*
+ * A sale is invisible in the document — payments simply end. sold.json is an optional
+ * local list of closed positions, kept out of the repository like the statements are.
+ */
+async function loadSold() {
+  try {
+    const response = await fetch('sold.json');
+    if (!response.ok) return;
+    const list = await response.json();
+    if (!Array.isArray(list)) return;
+    const before = sold.size;
+    list.forEach((ticker) => sold.add(String(ticker).toUpperCase()));
+    if (sold.size !== before) write(STORE.sold, [...sold]);
+  } catch { /* no file, no change */ }
+}
+
 async function loadQuotes(force) {
   const tickers = [...new Set(entries.map((e) => e.ticker))];
   if (!tickers.length) return;
@@ -327,10 +346,11 @@ function buildAsset(ticker, own, current) {
     ? perShareValues.reduce((sum, m) => sum + m.perShare, 0) / perShareValues.length
     : null;
 
+  const closed = sold.has(ticker);
   const estimate = estimateBasis(history, closes);
   const cost = costs[ticker] ?? estimate?.price ?? null;
   const startClose = closeAt(closes, first);
-  const position = price && last.shares ? price * last.shares : null;
+  const position = price && last.shares && !closed ? price * last.shares : null;
 
   return {
     ticker,
@@ -353,7 +373,8 @@ function buildAsset(ticker, own, current) {
     lastMonth: last.month,
     skipped,
     gap,
-    state: gap >= 3 ? 'stop' : gap === 2 ? 'late' : skipped ? 'miss' : 'ok',
+    sold: closed,
+    state: closed ? 'sold' : gap >= 3 ? 'stop' : gap === 2 ? 'late' : skipped ? 'miss' : 'ok',
     priceChange: price && startClose ? (price / startClose - 1) * 100 : null,
     cost,
     costEstimate: estimate?.price ?? null,
@@ -361,7 +382,7 @@ function buildAsset(ticker, own, current) {
     costPartial: estimate ? !estimate.priced : false,
     costChange: price && cost ? (price / cost - 1) * 100 : null,
     yieldOnCost: avgPerShare && cost ? (avgPerShare / cost) * 100 : null,
-    gain: price && cost && last.shares ? (price - cost) * last.shares : null,
+    gain: price && cost && last.shares && !closed ? (price - cost) * last.shares : null,
   };
 }
 
@@ -401,7 +422,7 @@ function rankOf(values, value) {
 }
 
 function scorable(asset) {
-  return asset.history.filter((m) => !m.skipped && m.perShare != null).length >= 3 && asset.avgYield != null;
+  return !asset.sold && asset.history.filter((m) => !m.skipped && m.perShare != null).length >= 3 && asset.avgYield != null;
 }
 
 function trendOf(asset) {
@@ -414,6 +435,15 @@ function trendOf(asset) {
 function rate(asset, portfolio) {
   const rule = RATING[asset.class];
   const paid = asset.history.filter((m) => !m.skipped && m.perShare != null);
+
+  if (asset.sold) {
+    return {
+      score: null,
+      label: 'Vendido',
+      tone: 'none',
+      notes: [`Posição encerrada · recebeu ${money(asset.total)} enquanto durou`],
+    };
+  }
 
   if (!scorable(asset)) {
     return {
@@ -500,12 +530,14 @@ function signed(value, digits = 1) {
   return `<span class="delta delta--${tone}">${sign}${Math.abs(value).toFixed(digits).replace('.', ',')}%</span>`;
 }
 
-const STATE_LABEL = { ok: 'Em dia', miss: 'Falhou', late: 'Atrasado', stop: 'Interrompido' };
-const STATE_CLASS = { ok: 'mark--ok', miss: 'mark--miss', late: 'mark--late', stop: 'mark--stop' };
+const STATE_LABEL = { ok: 'Em dia', miss: 'Falhou', late: 'Atrasado', stop: 'Interrompido', sold: 'Vendido' };
+const STATE_CLASS = {
+  ok: 'mark--ok', miss: 'mark--miss', late: 'mark--late', stop: 'mark--stop', sold: 'mark--sold',
+};
 
 function stateCell(asset) {
   const detail = asset.state === 'miss' ? ` ${asset.skipped}×`
-    : asset.state === 'ok' ? ''
+    : asset.state === 'ok' || asset.state === 'sold' ? ''
       : ` ${asset.gap} ${asset.gap > 1 ? 'meses' : 'mês'}`;
   return `<span class="mark ${STATE_CLASS[asset.state]}">${STATE_LABEL[asset.state]}${detail}</span>`;
 }
@@ -548,6 +580,7 @@ function say(message, clearAfter) {
   if (clearAfter) hintTimer = setTimeout(() => { $('#status').textContent = ''; }, clearAfter);
 }
 
+/* A closed position is history: it ranks after everything still held. */
 const SORTERS = {
   rating: (a, b) => (b.rating.score ?? -1) - (a.rating.score ?? -1) || b.total - a.total,
   total: (a, b) => b.total - a.total,
@@ -569,13 +602,16 @@ function renderSummary(assets, months, current) {
   const position = assets.reduce((t, a) => t + (a.position ?? 0), 0);
   const start = assets.reduce((t, a) => {
     const close = a.history[0].close;
-    return t + (close && a.shares ? close * a.shares : 0);
+    return t + (close && a.shares && !a.sold ? close * a.shares : 0);
   }, 0);
-  const invested = assets.reduce((t, a) => t + (a.cost && a.shares ? a.cost * a.shares : 0), 0);
-  const alerts = assets.filter((a) => a.state !== 'ok').length;
+  const invested = assets.reduce((t, a) => t + (a.cost && a.shares && !a.sold ? a.cost * a.shares : 0), 0);
+  const alerts = assets.filter((a) => a.state !== 'ok' && a.state !== 'sold').length;
+  const closed = assets.filter((a) => a.sold).length;
 
   const cells = [
-    ['Recebido', money(total), `${months.length} ${months.length > 1 ? 'meses' : 'mês'} · ${assets.length} ativos`],
+    ['Recebido', money(total),
+      `${months.length} ${months.length > 1 ? 'meses' : 'mês'} · ${assets.filter((a) => !a.sold).length} ativos${
+        closed ? ` · ${closed} vendido${closed > 1 ? 's' : ''}` : ''}`],
     ['Média mensal', money(average), `mediana ${money(median(months.map(sum)))}`],
     [monthLabel(current), money(inMonth), `${signed(inPrevious ? (inMonth / inPrevious - 1) * 100 : null)} vs. ${monthLabel(previous)}`],
     ['Yield do mês', position ? percent((inMonth / position) * 100) : dash,
@@ -656,6 +692,10 @@ function renderDetail(asset) {
                 data-cost="${asset.ticker}" aria-label="Preço médio de compra de ${asset.ticker}">
             </label>
             ${costFacts.map((f) => `<span>${f}</span>`).join('')}
+            <label class="check">
+              <input type="checkbox" data-sold="${asset.ticker}"${asset.sold ? ' checked' : ''}>
+              Posição vendida
+            </label>
           </div>
           <div class="detail__head detail__grade">${gradeFacts.map((f) => `<span>${f}</span>`).join('')}</div>
           <table>
@@ -699,7 +739,7 @@ function renderAssets(assets) {
     .map((a) => {
       const open = ui.expanded.has(a.ticker);
       const row = `
-        <tr class="row" tabindex="0" role="button" aria-expanded="${open}" data-ticker="${a.ticker}">
+        <tr class="row${a.sold ? ' row--sold' : ''}" tabindex="0" role="button" aria-expanded="${open}" data-ticker="${a.ticker}">
           <td class="ticker">${a.ticker}</td>
           <td>${sparkline(a.history)}</td>
           <td class="n">${a.shares ?? dash}${moveChip(a)}</td>
@@ -804,7 +844,7 @@ function render() {
   const visible = assets
     .filter((a) => ui.kind === 'all' || a.class === ui.kind)
     .filter((a) => a.ticker.includes(ui.query.toUpperCase()))
-    .sort(SORTERS[ui.sort]);
+    .sort((a, b) => (a.sold ? 1 : 0) - (b.sold ? 1 : 0) || SORTERS[ui.sort](a, b));
 
   renderSummary(visible, months, current);
   $('#foot').innerHTML = '';
@@ -853,6 +893,15 @@ $('#rows').addEventListener('keydown', (event) => {
 });
 
 $('#rows').addEventListener('change', (event) => {
+  const closed = event.target.dataset.sold;
+  if (closed) {
+    if (event.target.checked) sold.add(closed);
+    else sold.delete(closed);
+    write(STORE.sold, [...sold]);
+    render();
+    return;
+  }
+
   const ticker = event.target.dataset.cost;
   if (!ticker) return;
   const value = Number(event.target.value);
@@ -898,4 +947,5 @@ addEventListener('drop', (event) => {
 
 render();
 loadQuotes();
+loadSold().then(render);
 ingestFolder().then(() => loadQuotes());

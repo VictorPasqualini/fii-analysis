@@ -122,6 +122,13 @@ from this document alone. What the report derives instead:
   average-cost accounting. That estimate drives gain since purchase, total return with
   income, and yield on cost, and can be overridden per asset in the expanded row.
 
+A sale is the blind spot: the payments simply end, and the document never says whether
+the fund suspended them or the position was closed. Marking **Posição vendida** in the
+expanded row settles it — the asset drops out of the alerts, out of the current position
+and out of the rating, keeping the income it paid while it was held. The list is stored in
+the browser, and an optional `sold.json` in the project root (a JSON array of tickers,
+ignored by git like the statements) seeds it on load.
+
 Exact per-ticker buy and sell dates require a different document — a brokerage note
 (*nota de corretagem*) or a B3 custody movement report. Both would be parsed by adding
 a rule, as described above.
@@ -146,6 +153,7 @@ a rule, as described above.
 - [app.js](app.js) — PDF parsing, metrics, rendering
 - [serve.py](serve.py) — static server and quote proxy
 - `pdfs/` — local folder for statements, ignored by git
+- `sold.json` — optional list of closed positions, ignored by git
 
 ## License
 

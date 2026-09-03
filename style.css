@@ -179,6 +179,13 @@ tr.miss td { color: var(--ink-3); }
 .mark--miss { color: var(--hold); }
 .mark--late { color: var(--hold); }
 .mark--stop { color: var(--down); }
+.mark--sold { color: var(--ink-3); }
+
+.row--sold td { color: var(--ink-3); }
+.row--sold .ticker { font-weight: 500; }
+
+.check { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+.check input { margin: 0; }
 
 .spark { display: block; overflow: visible; }
 .spark rect { fill: #c3d3e2; }
