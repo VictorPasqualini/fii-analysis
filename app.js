@@ -13,6 +13,7 @@ const STORE = {
   sources: 'proventos.sources',
   quotes: 'proventos.quotes',
   sold: 'proventos.sold',
+  types: 'proventos.types',
 };
 const QUOTE_TTL = 30 * 60 * 1000;
 
@@ -28,6 +29,8 @@ let sources = read(STORE.sources, []);
 let quotes = read(STORE.quotes, { at: 0, data: {} });
 /* Which positions were closed: the statement shows the income stop, never the reason. */
 let sold = new Set(read(STORE.sold, []));
+/* Manual segment per ticker, for whatever the name does not reveal. */
+let types = read(STORE.types, {});
 const ui = { view: 'asset', kind: 'fii', query: '', sort: 'total', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
@@ -211,6 +214,17 @@ async function loadSold() {
   } catch { /* no file, no change */ }
 }
 
+async function loadTypes() {
+  try {
+    const response = await fetch('types.json');
+    if (!response.ok) return;
+    const map = await response.json();
+    if (!map || typeof map !== 'object') return;
+    types = { ...map, ...types };
+    write(STORE.types, types);
+  } catch { /* no file, no change */ }
+}
+
 async function loadQuotes(force) {
   const tickers = [...new Set(entries.map((e) => e.ticker))];
   if (!tickers.length) return;
@@ -251,6 +265,31 @@ const monthRange = (from, to) => {
   for (let m = from; monthsBetween(to, m) >= 0; m = shiftMonth(m, 1)) months.push(m);
   return months;
 };
+
+/*
+ * A statement says nothing about what a fund owns, and its name usually does. The quote
+ * API's industry covers part of the rest; anything still unmatched stays unlabelled
+ * rather than guessed. New wording: add a rule. types.json overrides all of it.
+ */
+const SEGMENTS = [
+  { type: 'FoF', match: /\bFOF|FOFII|FUNDOS? DE FUNDOS|FDO DE FDOS/i },
+  { type: 'Agro', match: /FIAGRO|\bAGRO|AGR[ÍI]COLA|TERRA[SX]/i },
+  { type: 'Papel', match: /RECEB\w{0,2}VEIS|CR[ÉE]DITO|\bCRI\b|RENDA FIXA|HIGH YIELD|SECURITIES|RENDIMENTOS IMOBILI/i },
+  { type: 'Híbrido', match: /HEDGE FUND|MULTIESTRAT|MULTI ESTRAT|H[ÍI]BRIDO/i },
+  { type: 'Tijolo', match: /LOG[ÍI]STIC|GALP[ÃA]|SHOPPING|VAREJO|MALL|LAJES|CORPORATE|ESCRIT[ÓO]RIO|OFFICE|RESIDENCIAL|RENDA URBANA|HOTEL|HOSPITAL|EDUCACIONAL|IM[ÓO]VEIS/i },
+];
+const INDUSTRIES = [
+  { type: 'Papel', match: /Mortgage/i },
+  { type: 'Tijolo', match: /Industrial|Office|Retail|Residential|Hotel|Healthcare/i },
+];
+
+function segmentOf(ticker, quote) {
+  if (types[ticker]) return types[ticker];
+  const name = quote.name || '';
+  const industry = quote.industry || '';
+  return (SEGMENTS.find((rule) => rule.match.test(name))
+    || INDUSTRIES.find((rule) => rule.match.test(industry)) || {}).type ?? null;
+}
 
 /* Monthly closes are sparse before the first trade; fall back to the newest earlier month. */
 function closeAt(closes, month) {
@@ -363,6 +402,8 @@ function buildAsset(ticker, own, current) {
     ticker,
     history,
     class: /11$/.test(ticker) ? 'fii' : 'acao',
+    name: quote.name ?? null,
+    segment: /11$/.test(ticker) ? segmentOf(ticker, quote) : 'Ação',
     price,
     close: last.close,
     shares: last.shares,
@@ -601,6 +642,7 @@ const SORTERS = {
   dyChange: (a, b) => (b.dyChange ?? -Infinity) - (a.dyChange ?? -Infinity),
   status: (a, b) => b.gap - a.gap || b.skipped - a.skipped || b.total - a.total,
   ticker: (a, b) => a.ticker.localeCompare(b.ticker),
+  segment: (a, b) => (a.segment ?? 'zz').localeCompare(b.segment ?? 'zz') || b.total - a.total,
 };
 
 function renderSummary(assets, months, current) {
@@ -662,6 +704,7 @@ function renderDetail(asset) {
     asset.avgYield ? `Yield ao ano <b>${percent(asset.avgYield * 12)}</b>` : null,
     asset.position ? `Retorno da posição em <b>${Math.round(asset.position / asset.average)} meses</b>` : null,
     `Primeiro pagamento <b>${monthLabel(asset.firstMonth)}</b>`,
+    asset.name ? `${asset.segment ? `<b>${asset.segment}</b> · ` : ''}${escapeHtml(asset.name)}` : null,
     ...asset.moves.map((m) => `Posição <b>${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)} cotas</b> entre ${monthLabel(shiftMonth(m.month, -1))} e ${monthLabel(m.month)}`),
   ].filter(Boolean);
 
@@ -738,6 +781,7 @@ function renderAssets(assets) {
   $('#head').innerHTML = `
     <tr>
       <th scope="col">Ticker</th>
+      <th scope="col">Tipo</th>
       <th scope="col">Histórico</th>
       <th scope="col" class="n">Cotas</th>
       <th scope="col" class="n">Cotação</th>
@@ -756,6 +800,8 @@ function renderAssets(assets) {
       const row = `
         <tr class="row${a.sold ? ' row--sold' : ''}" tabindex="0" role="button" aria-expanded="${open}" data-ticker="${a.ticker}">
           <td class="ticker">${a.ticker}</td>
+          <td>${a.segment ? `<span title="${escapeHtml(a.name ?? '')}">${a.segment}</span>`
+            : `<span class="void" title="${escapeHtml(a.name ?? 'sem classificação')}">—</span>`}</td>
           <td>${sparkline(a.history)}</td>
           <td class="n">${a.shares ?? dash}</td>
           <td class="n">${a.price != null ? money(a.price) : dash}</td>
@@ -969,5 +1015,5 @@ addEventListener('drop', (event) => {
 
 render();
 loadQuotes();
-loadSold().then(render);
+Promise.all([loadSold(), loadTypes()]).then(render);
 ingestFolder().then(() => loadQuotes());

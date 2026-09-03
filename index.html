@@ -56,6 +56,7 @@
           <option value="cost">vs. compra</option>
           <option value="dyChange">DY vs. anterior</option>
           <option value="status">Situação</option>
+          <option value="segment">Tipo</option>
           <option value="ticker">Ticker</option>
         </select>
       </label>
@@ -78,7 +79,9 @@
         mostram — regularidade, renda, tendência e preço de entrada. Não olha fundamento
         (P/VP, vacância, alavancagem, resultado) e não é recomendação. Venda não aparece no
         extrato: marque <b>Posição vendida</b> na linha expandida, ou liste os tickers em
-        <code>sold.json</code>.
+        <code>sold.json</code>. O tipo (papel, tijolo, agro, FoF) vem do nome do fundo e do
+        setor informado pela API; o que não for reconhecido fica sem classificação e pode ser
+        definido em <code>types.json</code>.
       </p>
       <details>
         <summary id="sources">Extratos</summary>

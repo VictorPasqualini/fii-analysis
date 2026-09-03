@@ -20,28 +20,58 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-CACHE_FILE = ROOT / ".cache" / "quotes.json"
+CACHE_DIR = ROOT / ".cache"
 CACHE_TTL = 30 * 60  # seconds
+PROFILE_TTL = 30 * 24 * 60 * 60  # a fund's name and industry outlive its price
 CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5y&interval=1mo"
+SEARCH_URL = "https://query2.finance.yahoo.com/v1/finance/search?q={symbol}&quotesCount=1&newsCount=0"
 TIMEOUT = 15
 
 _lock = threading.Lock()
-_cache = {}
+_stores = {"quotes": {}, "profiles": {}}
 
 
 def _load_cache():
-    try:
-        _cache.update(json.loads(CACHE_FILE.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    for name, store in _stores.items():
+        try:
+            store.update(json.loads((CACHE_DIR / f"{name}.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
 
 
-def _save_cache():
+def _save_cache(name):
     try:
-        CACHE_FILE.parent.mkdir(exist_ok=True)
-        CACHE_FILE.write_text(json.dumps(_cache), encoding="utf-8")
+        CACHE_DIR.mkdir(exist_ok=True)
+        (CACHE_DIR / f"{name}.json").write_text(json.dumps(_stores[name]), encoding="utf-8")
     except OSError:
         pass
+
+
+def get_json(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)
+
+
+def cached(name, ttl, ticker, fetch):
+    """One entry per ticker per store, with the stale copy as the fallback."""
+    now = time.time()
+    with _lock:
+        entry = _stores[name].get(ticker)
+    if entry and now - entry["at"] < ttl:
+        return entry["data"]
+
+    try:
+        data = fetch(ticker)
+    except (urllib.error.URLError, KeyError, IndexError, ValueError, TimeoutError) as error:
+        if entry:  # stale beats nothing when the API is unreachable
+            return entry["data"]
+        return {"error": str(error)}
+
+    with _lock:
+        _stores[name][ticker] = {"at": now, "data": data}
+        _save_cache(name)
+    return data
 
 
 def symbol_for(ticker):
@@ -50,11 +80,7 @@ def symbol_for(ticker):
 
 
 def fetch(ticker):
-    url = CHART_URL.format(symbol=urllib.parse.quote(symbol_for(ticker)))
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        payload = json.load(response)
-
+    payload = get_json(CHART_URL.format(symbol=urllib.parse.quote(symbol_for(ticker))))
     result = payload["chart"]["result"][0]
     meta = result["meta"]
     offset = timedelta(seconds=meta.get("gmtoffset", 0))
@@ -74,24 +100,19 @@ def fetch(ticker):
     return {"price": price, "currency": meta.get("currency", "BRL"), "closes": closes}
 
 
-def quote(ticker):
-    now = time.time()
-    with _lock:
-        cached = _cache.get(ticker)
-    if cached and now - cached["at"] < CACHE_TTL:
-        return cached["data"]
+def fetch_profile(ticker):
+    """A statement has no fund profile; the search endpoint names the fund and its industry."""
+    payload = get_json(SEARCH_URL.format(symbol=urllib.parse.quote(symbol_for(ticker))))
+    found = (payload.get("quotes") or [{}])[0]
+    return {
+        "name": found.get("longname") or found.get("shortname"),
+        "industry": found.get("industry"),
+    }
 
-    try:
-        data = fetch(ticker)
-    except (urllib.error.URLError, KeyError, IndexError, ValueError, TimeoutError) as error:
-        if cached:  # stale beats nothing when the API is unreachable
-            return cached["data"]
-        return {"error": str(error)}
 
-    with _lock:
-        _cache[ticker] = {"at": now, "data": data}
-        _save_cache()
-    return data
+def describe(ticker):
+    return {**cached("quotes", CACHE_TTL, ticker, fetch),
+            **cached("profiles", PROFILE_TTL, ticker, fetch_profile)}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -110,7 +131,7 @@ class Handler(SimpleHTTPRequestHandler):
         tickers = list(dict.fromkeys(tickers))[:120]
 
         with ThreadPoolExecutor(max_workers=8) as pool:
-            quotes = dict(zip(tickers, pool.map(quote, tickers)))
+            quotes = dict(zip(tickers, pool.map(describe, tickers)))
 
         body = json.dumps(quotes).encode("utf-8")
         self.send_response(200)

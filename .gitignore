@@ -22,3 +22,4 @@ __pycache__/
 
 # closed positions, personal
 sold.json
+types.json

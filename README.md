@@ -21,9 +21,11 @@ Per asset:
 - Payment status: up to date, skipped a month, late, or stopped paying
 - A rating (see below) with the numbers behind it
 - First payment month, and any change in the share count between two payments,
-  shown as a `+32` / `-10` chip on the position
+  stated in the expanded row
 - Estimated average purchase price, which adds gain since purchase, total return
   including income, and yield on cost; it can be overridden by hand per asset
+- The fund type (see below), sortable, so paper, brick, agribusiness and fund-of-funds
+  positions can be read apart
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio, the
@@ -105,6 +107,29 @@ The rating reads an income stream, not a company. Nothing in a bank statement de
 vacancy, leverage, debt, contract duration or results, and a few months of history is a
 small sample. It ranks what is in the data; it is not investment advice.
 
+## Fund type
+
+Brazilian REITs are usually grouped by what they hold: *Papel* (credit — CRIs and
+similar), *Tijolo* (buildings), *Agro* (agribusiness receivables), *FoF* (funds of
+funds) and *Híbrido* (a mix). A statement carries none of that, so the type is inferred
+from the fund's registered name, which the quote proxy returns alongside the price, and
+from the coarse industry that endpoint reports:
+
+```js
+const SEGMENTS = [
+  { type: 'FoF', match: /\bFOF|FOFII|FUNDOS? DE FUNDOS|FDO DE FDOS/i },
+  { type: 'Agro', match: /FIAGRO|\bAGRO|AGR[ÍI]COLA|TERRA[SX]/i },
+  ...
+];
+```
+
+Names are matched in order, industry only when no name rule hits, and anything still
+unmatched stays blank rather than guessed — a name like *Iridium* or *Hectare* says
+nothing about the portfolio behind it. Two escape hatches: add a rule for wording that
+repeats across funds, or write the exceptions into `types.json` in the project root
+(`{"ABCD11": "Papel"}`, ignored by git), which overrides everything else. Stocks are
+labelled *Ação* and skip the classification entirely.
+
 ## Positions, buys and sells
 
 An account statement records cash, not custody: trades settle as a single aggregated
@@ -147,7 +172,9 @@ a rule, as described above.
 - Trades are aggregated per brokerage note, so buys and sells are bounded to a month
   window rather than dated, and are not attributed to a ticker.
 - Quotes come from a public endpoint with no contract behind it. A ticker it does
-  not know simply shows no price.
+  not know simply shows no price, and no name to classify it by either.
+- The fund type is read off a name, not off a portfolio report, so a fund whose name
+  does not describe what it holds needs an entry in `types.json`.
 
 ## Files
 
@@ -157,6 +184,7 @@ a rule, as described above.
 - [serve.py](serve.py) — static server and quote proxy
 - `pdfs/` — local folder for statements, ignored by git
 - `sold.json` — optional list of closed positions, ignored by git
+- `types.json` — optional per-ticker fund type overrides, ignored by git
 
 ## License
 
