@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1116">
 <title>Proventos</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -76,15 +77,18 @@
         Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
         cada mês usa o fechamento daquele mês. O extrato não traz preço de compra: o preço
         médio é estimado pela cotação da janela em que a quantidade de cotas mudou, e pode
-        ser ajustado na linha expandida. A avaliação pontua só o que o extrato e a cotação
-        mostram — regularidade, renda, tendência e preço de entrada. Não olha fundamento
-        (P/VP, vacância, alavancagem, resultado) e não é recomendação. Venda não aparece no
+        ser ajustado na linha expandida. A avaliação pontua regularidade, renda, tendência,
+        preço de entrada e porte, e desconta os riscos que o próprio balanço do fundo declara
+        — concentração em crédito, alavancagem, obras, títulos vencidos e valor patrimonial
+        em queda. Não olha vacância nem contrato, e não é recomendação. Venda não aparece no
         extrato: marque <b>Posição vendida</b> na linha expandida, ou liste os tickers em
         <code>sold.json</code>. O tipo (papel, tijolo, agro, FoF) vem do nome do fundo e do
         setor informado pela API; o que não for reconhecido fica sem classificação e pode ser
         definido em <code>types.json</code>. Patrimônio líquido, valor patrimonial da cota,
-        número de cotistas e a carteira declarada vêm do informe mensal que cada fundo entrega
-        à CVM — o porte entra na nota, e fundo com menos de R$ 100 milhões é limitado nela.
+        número de cotistas e a carteira declarada — CRI, LCI, debêntures, imóveis, cotas de
+        outros fundos — vêm do informe mensal que cada fundo entrega à CVM, junto de
+        alavancagem, obras e a variação do valor patrimonial da cota. O porte entra na nota,
+        e fundo com menos de R$ 100 milhões é limitado nela.
       </p>
       <details>
         <summary id="sources">Extratos</summary>

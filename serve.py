@@ -161,22 +161,66 @@ def number(row, *fields):
     return total
 
 
-def share_out(buckets):
-    """What the fund holds, as fractions. Cash and receivables are left out: every
-    fund carries them, so they say nothing about the strategy."""
-    total = sum(buckets.values())
+def share_out(held):
+    """What the money is in, as fractions of itself. Cash and receivables are left out:
+    every fund carries them, so they say nothing about the strategy."""
+    total = sum(value for value in held.values() if value > 0)
     if total <= 0:
         return None
-    return {name: round(value / total, 4) for name, value in buckets.items()}
+    return {name: round(value / total, 4) for name, value in held.items() if value > 0}
 
 
-REAL_ESTATE = ("Terrenos", "Imoveis_Renda_Acabados", "Imoveis_Renda_Construcao",
-               "Imoveis_Venda_Acabados", "Imoveis_Venda_Construcao", "Outros_Direitos_Reais",
-               "Acoes_Sociedades_Atividades_FII", "Cotas_Sociedades_Atividades_FII")
-PAPER = ("CRI", "CRI_CRA", "Letras_Hipotecarias", "LCI", "LCI_LCA", "LIG", "CEPAC",
-         "Debentures", "Cedulas_Debentures", "Notas_Promissorias",
-         "Certificados_Deposito_Valores_Mobiliarios")
-SHARES_OF_FUNDS = ("FII", "FDIC", "Fundo_Acoes", "FIP")
+def ratio(value, base):
+    """Zero is an answer here — no debt, nothing overdue — and missing is not."""
+    return round(value / base, 4) if base else None
+
+
+def series_by_fund(rows, key):
+    """Every month a fund filed, oldest first, keeping the last version of each."""
+    filed = {}
+    for row in rows:
+        filed.setdefault(row[key], {})[row["Data_Referencia"]] = row
+    return {fund: [row for _, row in sorted(months.items())] for fund, months in filed.items()}
+
+
+def book_trend(filings, field="Valor_Patrimonial_Cotas"):
+    """Book value per share across the filed months. A fund distributing more than it
+    earns shows it here months before the price does."""
+    values = [value for value in (number(row, field) for row in filings) if value > 0]
+    if len(values) < 3:
+        return None
+    return {"change": round(values[-1] / values[0] - 1, 4), "months": len(values) - 1}
+
+
+FII_BUCKETS = {
+    "cri": ("CRI", "CRI_CRA", "CEPAC"),
+    "lci": ("LCI", "LCI_LCA", "LIG", "Letras_Hipotecarias"),
+    "divida": ("Debentures", "Cedulas_Debentures", "Notas_Promissorias",
+               "Certificados_Deposito_Valores_Mobiliarios"),
+    "imoveis": ("Terrenos", "Imoveis_Renda_Acabados", "Imoveis_Renda_Construcao",
+                "Imoveis_Venda_Acabados", "Imoveis_Venda_Construcao", "Outros_Direitos_Reais"),
+    "sociedades": ("Acoes_Sociedades_Atividades_FII", "Cotas_Sociedades_Atividades_FII"),
+    "fundos": ("FII", "Outras_Cotas_FI", "Fundo_Acoes"),
+    "creditorios": ("FDIC", "FIP"),
+    "acoes": ("Acoes", "Bonus_Subscricao"),
+}
+AGRO_BUCKETS = {
+    "cri": ("Titulos_Securitizacao",),
+    "divida": ("Titulos_Divida_Corporativa",),
+    "credito": ("Valor_Titulos_Credito", "Demais_Direitos_Creditorios"),
+    "imoveis": ("Imoveis_Rurais",),
+    "sociedades": ("Participacoes_Societarias",),
+    "fundos": ("Cotas_Fundos_Investimento",),
+    "acoes": ("Acoes_Certificados_Deposito",),
+}
+UNDER_CONSTRUCTION = ("Terrenos", "Imoveis_Renda_Construcao", "Imoveis_Venda_Construcao")
+
+
+def holdings(row, buckets):
+    held = {name: number(row, *fields) for name, fields in buckets.items()}
+    # Only the parent line is filled when a fund does not break its properties down.
+    held["imoveis"] = held["imoveis"] or number(row, "Direitos_Bens_Imoveis")
+    return share_out(held)
 
 
 def read_fii(index):
@@ -190,34 +234,41 @@ def read_fii(index):
     else:
         return
 
-    general = newest_by(read_table(archive, f"inf_mensal_fii_geral_{attempt}.csv"), "Codigo_ISIN")
-    extra = newest_by(read_table(archive, f"inf_mensal_fii_complemento_{attempt}.csv"), "CNPJ_Fundo_Classe")
+    # Per fund, not per ISIN: two funds can carry the same code, one of them stale.
+    general = newest_by(read_table(archive, f"inf_mensal_fii_geral_{attempt}.csv"), "CNPJ_Fundo_Classe")
+    history = series_by_fund(read_table(archive, f"inf_mensal_fii_complemento_{attempt}.csv"),
+                             "CNPJ_Fundo_Classe")
     sheet = newest_by(read_table(archive, f"inf_mensal_fii_ativo_passivo_{attempt}.csv"), "CNPJ_Fundo_Classe")
 
-    for isin, row in general.items():
-        code = isin[2:6]
+    for cnpj, row in general.items():
+        code = (row.get("Codigo_ISIN") or "")[2:6]
         if len(code) != 4 or not code.isalpha():
             continue
-        cnpj = row["CNPJ_Fundo_Classe"]
-        complement = extra.get(cnpj, {})
-        assets = sheet.get(cnpj)
-        index[code] = {
+        filings = history.get(cnpj, [])
+        complement = filings[-1] if filings else {}
+        assets = sheet.get(cnpj, {})
+        worth = number(complement, "Patrimonio_Liquido") or None
+        invested = number(assets, "Total_Investido")
+        index.setdefault(code, []).append({
             "name": row["Nome_Fundo_Classe"],
             "cnpj": cnpj,
             "month": (complement.get("Data_Referencia") or row["Data_Referencia"])[:7],
-            "netWorth": number(complement, "Patrimonio_Liquido") or None,
+            "netWorth": worth,
             "bookValue": number(complement, "Valor_Patrimonial_Cotas") or None,
             "holders": int(number(complement, "Total_Numero_Cotistas")) or None,
-            "holds": assets and share_out({
-                "imoveis": number(assets, *REAL_ESTATE) or number(assets, "Direitos_Bens_Imoveis"),
-                "papel": number(assets, *PAPER),
-                "fundos": number(assets, *SHARES_OF_FUNDS),
-            }),
-        }
+            "holds": holdings(assets, FII_BUCKETS),
+            "building": ratio(number(assets, *UNDER_CONSTRUCTION), invested),
+            "leverage": ratio(number(assets, "Obrigacoes_Securitizacao_Recebiveis",
+                                     "Obrigacoes_Aquisicao_Imoveis"), worth),
+            "book": book_trend(filings),
+            "amortized": round(sum(number(f, "Percentual_Amortizacao_Cotas_Mes")
+                                   for f in filings), 6) or None,
+        })
 
 
 def read_fiagro(index):
-    """Agribusiness funds file the same report in a dataset of their own, monthly."""
+    """Agribusiness funds file the same report in a dataset of their own, one month per
+    archive, so there is a single filing to read and no book value trend to take."""
     month = datetime.now().replace(day=1)
     for _ in range(6):
         month = (month - timedelta(days=1)).replace(day=1)
@@ -230,24 +281,26 @@ def read_fiagro(index):
             code = (row.get("Codigo_ISIN") or "")[2:6]
             if len(code) != 4 or not code.isalpha() or code in index:
                 continue
-            index[code] = {
+            worth = number(row, "Patrimonio_Liquido") or None
+            index[code] = [{
                 "name": row["Nome_Classe"],
                 "cnpj": row["CNPJ_Classe"],
                 "month": row["Data_Referencia"][:7],
-                "netWorth": number(row, "Patrimonio_Liquido") or None,
+                "netWorth": worth,
                 "bookValue": number(row, "Valor_Patrimonial_Cotas") or None,
                 "holders": int(number(row, "Numero_Cotistas")) or None,
-                "holds": share_out({
-                    "imoveis": number(row, "Imoveis_Rurais", "Participacoes_Societarias"),
-                    "papel": number(row, "Titulos_Securitizacao", "Valor_Titulos_Credito",
-                                    "Titulos_Divida_Corporativa", "Demais_Direitos_Creditorios"),
-                    "fundos": number(row, "FII", "FIAGRO", "FIDC", "FIP", "FIIM"),
-                }),
-            }
+                "holds": holdings(row, AGRO_BUCKETS),
+                "leverage": ratio(number(row, "Obrigacoes_Aquisicao_Ativos"), worth),
+                # Only this dataset ages its receivables, and a late one is a late one.
+                "overdue": ratio(number(row, "Vencidos"),
+                                 number(row, "Vencidos", "A_Vencer")),
+            }]
         return
 
 
 def build_funds(_):
+    """ISIN root to the filings under it — plural, because a fund that changed its name
+    keeps the code and the next fund to use it files under the same one."""
     index = {}
     read_fii(index)
     read_fiagro(index)
@@ -267,31 +320,37 @@ def words(name):
     return {word for word in letters.split() if len(word) > 1 and word not in NOISE}
 
 
-def by_name(catalog, name):
-    """A renamed fund keeps filing under its old ISIN, so the join misses it; the name
-    still lands. Only an unambiguous winner counts, or a sibling fund would answer."""
+def by_name(filings, name):
+    """The filing whose fund is the one being asked about. Only an unambiguous winner
+    counts: families of near-identically named funds are the norm here."""
     asked = words(name or "")
-    if not asked:
+    if not asked or not filings:
         return None
-    ranked = sorted((len(asked & other) / len(asked | other), position)
-                    for position, (other, _) in enumerate(catalog))
-    (best, position), (runner_up, _) = ranked[-1], ranked[-2]
-    return catalog[position][1] if best >= 0.5 and best > runner_up else None
+    ranked = sorted((len(asked & words(filing["name"])) / len(asked | words(filing["name"])), position)
+                    for position, filing in enumerate(filings))
+    best, position = ranked[-1]
+    runner_up = ranked[-2][0] if len(ranked) > 1 else 0
+    return filings[position] if best >= 0.5 and best > runner_up else None
 
 
 def fundamentals(tickers):
-    """Ticker to filing, joined on the ISIN: MXRF11 files under BRMXRFCTF008."""
+    """Ticker to filing, joined on the ISIN: MXRF11 files under BRMXRFCTF008. When the
+    code answers with nothing or with more than one fund, the name decides."""
     index = cached("funds", FUNDS_TTL, "index", build_funds)
     if "error" in index:
         return {ticker: {} for ticker in tickers}
 
-    found = {ticker: index.get(ticker[:4].upper(), {}) for ticker in tickers}
-    missing = [ticker for ticker, filing in found.items() if not filing]
-    if missing and len(index) > 1:
-        catalog = [(words(filing["name"]), filing) for filing in index.values()]
-        for ticker in missing:
-            profile = cached("profiles", PROFILE_TTL, ticker, fetch_profile)
-            found[ticker] = by_name(catalog, profile.get("name")) or {}
+    every = None
+    found = {}
+    for ticker in tickers:
+        options = index.get(ticker[:4].upper(), [])
+        if len(options) == 1:
+            found[ticker] = options[0]
+            continue
+        if not options:
+            every = every or [filing for filings in index.values() for filing in filings]
+        profile = cached("profiles", PROFILE_TTL, ticker, fetch_profile)
+        found[ticker] = by_name(options or every, profile.get("name")) or {}
     return found
 
 

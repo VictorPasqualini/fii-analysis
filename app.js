@@ -431,6 +431,13 @@ function buildAsset(ticker, own, current) {
     bookValue: fund.bookValue ?? null,
     holders: fund.holders ?? null,
     holds: fund.holds ?? null,
+    credit: fund.holds ? shareOf(fund.holds, CREDIT) : null,
+    leverage: fund.leverage ?? null,
+    building: fund.building ?? null,
+    overdue: fund.overdue ?? null,
+    amortized: fund.amortized ?? null,
+    book: fund.book ?? null,
+    bookDrift: fund.book ? (1 + fund.book.change) ** (12 / fund.book.months) - 1 : null,
     filedAt: fund.month ?? null,
     priceToBook: price != null && fund.bookValue ? price / fund.bookValue : null,
     price,
@@ -485,6 +492,16 @@ const RATING = {
 };
 const SMALL_FUND = 100e6;
 const DEEP_DISCOUNT = 0.7;
+/* Thresholds for what the fund holds: past these, the risk is worth naming. */
+const HEAVY_CREDIT = 0.7;
+const HEAVY_DEBT = 0.25;
+const LATE_CREDIT = 0.05;
+const BOOK_DRIFT = 0.03;
+const UNDER_WORKS = 0.25;
+const OUTSOURCED = 0.5;
+/* Everything a fund lends: it defaults, it is repriced, it does not empty out. */
+const CREDIT = ['cri', 'lci', 'divida', 'credito', 'creditorios'];
+const shareOf = (holds, keys) => keys.reduce((sum, key) => sum + (holds[key] ?? 0), 0);
 const GRADES = [
   { from: 70, label: 'Reforçar', tone: 'ok' },
   { from: 52, label: 'Manter', tone: 'hold' },
@@ -570,7 +587,7 @@ function rate(asset, portfolio) {
   } else if (asset.class === 'fii') {
     notes.push('Sem informe da CVM: o porte do fundo ficou fora da nota');
   }
-  if (asset.holds) notes.push(`Carteira declarada: ${holdsLabel(asset.holds)}`);
+  if (asset.holds) notes.push(`Investe em ${holdsLabel(asset.holds)}`);
   if (asset.priceToBook) {
     notes.push(`Negocia a ${asset.priceToBook.toFixed(2).replace('.', ',')} do valor patrimonial de ${money(asset.bookValue)} por cota`);
   }
@@ -595,6 +612,37 @@ function rate(asset, portfolio) {
     score = Math.min(score, 65);
     notes.push('Cotação bem abaixo do valor patrimonial: o mercado desconta a carteira declarada');
   }
+  /* What a fund holds is what can go wrong with it: a loan defaults, a building
+     empties, an unfinished one has no tenant yet. */
+  if (asset.credit >= HEAVY_CREDIT) {
+    score -= 5;
+    notes.push(`${Math.round(asset.credit * 100)}% em crédito privado: o risco aqui é calote e remarcação, não vacância`);
+  }
+  /* Book value per share only falls when the portfolio is written down or paid out
+     beyond what it earned. Rated per year, so six filings and twelve compare. */
+  if (asset.bookDrift != null && asset.bookDrift <= -BOOK_DRIFT) {
+    score -= Math.min(12, Math.round(-asset.bookDrift * 120));
+    notes.push(`Valor patrimonial encolhendo ${percent(-asset.bookDrift * 100)} ao ano: a carteira vem sendo remarcada para baixo`);
+  }
+  if (asset.overdue >= LATE_CREDIT) {
+    score -= 8;
+    notes.push(`${Math.round(asset.overdue * 100)}% dos títulos já venceram sem receber`);
+  }
+  if (asset.leverage >= HEAVY_DEBT) {
+    score -= 6;
+    notes.push(`Alavancado: as obrigações somam ${Math.round(asset.leverage * 100)}% do patrimônio`);
+  }
+  if (asset.building >= UNDER_WORKS) {
+    score -= 4;
+    notes.push(`${Math.round(asset.building * 100)}% em obras e terrenos: renda que ainda não existe`);
+  }
+  if (asset.amortized >= 0.01) {
+    notes.push(`Amortizou ${percent(asset.amortized * 100)} das cotas: parte do que entrou é capital de volta`);
+  }
+  if (asset.holds && asset.holds.fundos >= OUTSOURCED) {
+    notes.push('Investe sobretudo em cotas de outros fundos: taxa sobre taxa, e o risco é o de quem está embaixo');
+  }
+  score = Math.max(0, score);
   if (paid.length < 6) notes.push('Histórico curto: a nota melhora com mais extratos');
 
   const grade = GRADES.find((g) => score >= g.from);
@@ -637,7 +685,11 @@ const compact = (v) => (v >= 1e9 ? `R$ ${(v / 1e9).toFixed(1).replace('.', ',')}
   : v >= 1e6 ? `R$ ${Math.round(v / 1e6)} mi`
     : money(v));
 
-const HOLDING_NAMES = { papel: 'papel', imoveis: 'imóveis', fundos: 'cotas de fundos' };
+const HOLDING_NAMES = {
+  cri: 'CRI', lci: 'LCI e LIG', divida: 'debêntures', credito: 'títulos do agronegócio',
+  imoveis: 'imóveis', sociedades: 'participações em sociedades', fundos: 'cotas de fundos',
+  creditorios: 'cotas de FIDC e FIP', acoes: 'ações',
+};
 const holdsLabel = (holds) => Object.entries(holds)
   .filter(([, share]) => share >= 0.01)
   .sort((a, b) => b[1] - a[1])
@@ -779,7 +831,10 @@ function renderDetail(asset) {
     asset.name ? `${asset.segment ? `<b>${asset.segment}</b> · ` : ''}${escapeHtml(asset.name)}` : null,
     asset.netWorth ? `Patrimônio líquido <b>${compact(asset.netWorth)}</b>${asset.holders ? ` · ${asset.holders.toLocaleString('pt-BR')} cotistas` : ''} <span class="est" title="Informe mensal entregue à CVM">${monthLabel(asset.filedAt)}</span>` : null,
     asset.priceToBook ? `Valor patrimonial <b>${money(asset.bookValue)}</b> por cota · P/VP <b>${asset.priceToBook.toFixed(2).replace('.', ',')}</b>` : null,
-    asset.holds ? `Carteira <b>${holdsLabel(asset.holds)}</b>` : null,
+    asset.holds ? `Investe em <b>${holdsLabel(asset.holds)}</b>` : null,
+    asset.book ? `Valor patrimonial ${signed(asset.book.change * 100)} em ${asset.book.months} meses` : null,
+    asset.leverage ? `Obrigações <b>${Math.round(asset.leverage * 100)}%</b> do patrimônio` : null,
+    asset.overdue ? `Títulos vencidos <b>${Math.round(asset.overdue * 100)}%</b> da carteira` : null,
     ...asset.moves.map((m) => `Posição <b>${m.sharesChange > 0 ? '+' : '−'}${Math.abs(m.sharesChange)} cotas</b> entre ${monthLabel(shiftMonth(m.month, -1))} e ${monthLabel(m.month)}`),
   ].filter(Boolean);
 

@@ -28,7 +28,13 @@ Per asset:
 - The fund type (see below), sortable, so paper, brick, agribusiness and fund-of-funds
   positions can be read apart
 - Net assets, book value per share, price to book, and the number of shareholders, as
-  filed with the regulator, along with the mix the fund declares it holds
+  filed with the regulator
+- What the fund declares it actually holds, broken down by asset class — CRIs, LCIs and
+  LIGs, debentures, agribusiness receivables, property, stakes in companies, shares of
+  other funds, FIDC and FIP shares, stocks — plus the balance-sheet risks that follow
+  from it: debt against net assets, the share sitting in construction and land, overdue
+  receivables, share amortisation, and the drift of book value per share across the
+  months the fund has filed
 
 Per month (matrix view): every ticker against every month in the period, with the
 months a fund skipped marked explicitly, totals per month for the whole portfolio, the
@@ -49,7 +55,8 @@ python serve.py
 ```
 
 Open <http://localhost:8000>. Everything in `pdfs/` is read on load; files can also
-be dropped on the page or picked with **Adicionar extrato**.
+be dropped on the page or picked with **Adicionar extrato**. The page is dark, and says
+so through `color-scheme`, so scrollbars and native controls follow.
 
 `serve.py` serves the page and exposes two endpoints, both caching to `.cache/`:
 `/api/quotes?tickers=A,B,C` fetches the current price and 5 years of monthly closes
@@ -107,7 +114,7 @@ A component with nothing behind it — no filing for the fund, no payment schedu
 hands its weight to the others instead of scoring zero, so a missing report lowers
 confidence in the score without lowering the score itself.
 
-Four corrections apply after the weighted sum. A yield far above the pack costs 10 points,
+Corrections apply after the weighted sum. A yield far above the pack costs 10 points,
 because it is usually capital coming back rather than income. An asset that is late or has
 stopped paying is capped at 45. A fund with less than R$ 100 million in net assets is
 capped at 65: a single default, vacancy or lawsuit moves a fund that size, its shares
@@ -116,10 +123,32 @@ trade thinly, and its fixed costs are divided among fewer of them. A fund tradin
 the portfolio the fund reported, and that disagreement is usually about credit. Fewer than
 three priced payments produces no score at all.
 
-The rating reads an income stream and the size of the fund behind it, not a company.
-Nothing in a bank statement or a monthly filing describes vacancy, leverage, contract
-duration or the quality of a specific loan, and a few months of history is a small sample.
-It ranks what is in the data; it is not investment advice.
+Then the balance sheet is read for risk, because what a fund holds is what can go wrong
+with it: a loan defaults, a building empties, an unfinished one has no tenant yet. Each
+threshold crossed costs points and states itself in plain words on the row:
+
+| Signal | Threshold | Cost |
+| --- | --- | --- |
+| Private credit concentration | 70% of the portfolio lent out | 5 |
+| Book value per share shrinking | −3% a year or worse | up to 12, proportional |
+| Overdue receivables | 5% of the paper past due | 8 |
+| Debt | obligations at 25% of net assets | 6 |
+| Construction and land | 25% of what is invested | 4 |
+
+Two more are stated without a penalty, because they describe the shape of the fund rather
+than a fault in it: shares amortised during the filed months, which means part of what
+arrived was capital coming back, and a portfolio held mostly through other funds, where
+there is a fee under the fee and the risk belongs to whoever is underneath.
+
+Book value per share is the slowest of these to lie. A fund distributing more than it
+earns, or carrying loans it has not yet written down, shows it there months before the
+price catches up — so the drift is annualised from the filed months and charged in
+proportion, not as a flat mark.
+
+The rating reads an income stream, the size of the fund behind it and the risks its own
+balance sheet declares — not a company. Nothing in a bank statement or a monthly filing
+describes vacancy, contract duration or the quality of a specific loan, and a few months
+of history is a small sample. It ranks what is in the data; it is not investment advice.
 
 ## Fund type
 
@@ -148,18 +177,28 @@ labelled *Ação* and skip the classification entirely.
 
 Every Brazilian REIT files a monthly report with the CVM, the securities regulator, and
 those reports are published as open data. `/api/funds` downloads two of those datasets —
-the yearly REIT archive and the monthly agribusiness one — keeps the newest filing per
-fund, and returns net assets, book value per share, the number of shareholders and a
-breakdown of the assets into property, paper and shares of other funds.
+the yearly REIT archive and the monthly agribusiness one — and returns, per fund, net
+assets, book value per share, the number of shareholders, the portfolio broken down by
+asset class, obligations against net assets, the share in construction and land, and the
+trend of book value per share across every month the fund has filed. The agribusiness
+dataset is the only one that ages its receivables, so overdue paper is reported for those
+funds alone.
+
+The breakdown is read from the balance sheet and normalised into shares of itself. Cash
+and receivables are left out of that total: every fund carries them, so they say nothing
+about the strategy. Funds that do not itemise their buildings report a single parent line
+instead, which is used when the detailed ones are empty.
 
 Filings carry no ticker, so they are joined on the ISIN: MXRF11 files under
-`BRMXRFCTF008`, and characters three to six are the ticker's root. A renamed fund keeps
-its old ISIN on file, which breaks that join; the name is then compared with the one the
-quote endpoint returns, and the filing is accepted only when a single fund wins clearly,
-because families of near-identically named funds are common. A fund matched by neither
-simply has no filing, and its size drops out of the rating.
+`BRMXRFCTF008`, and characters three to six are the ticker's root. That root is not unique
+— a fund that changed its name keeps the code on file, and the next fund to use it files
+under the same one — so every filing under a root is kept and the fund's registered name,
+which the quote endpoint returns, decides between them. A filing is accepted only when a
+single candidate wins clearly, because families of near-identically named funds are the
+norm here; an ambiguous root is left unmatched rather than labelled wrongly. A fund matched
+by neither simply has no filing, and its size and balance sheet drop out of the rating.
 
-The declared mix is shown for information and does not set the fund type. A REIT that owns
+The declared mix is shown and rated, but it does not set the fund type. A REIT that owns
 its buildings through wholly-owned subsidiary funds reports them as shares of funds, not as
 property, so the balance sheet would label several brick funds as funds of funds.
 
@@ -213,6 +252,15 @@ a rule, as described above.
 - Book value is what the fund reports its assets to be worth. A credit fund that has not
   yet written down a defaulted loan reports it at face value, which is exactly the case
   where price to book looks most attractive.
+- The asset classes are the ones the balance sheet has fields for, and a fund answering
+  in the wrong field is reported in the wrong class. The shares are of the declared
+  portfolio, so a fund holding assets through subsidiary structures shows those
+  structures, not what is inside them.
+- Book value per share needs at least three filed months before a trend is computed, and
+  it moves for reasons other than the portfolio: an amortisation lowers it by design.
+  Amortisation is stated on the row for that reason.
+- Administration fees are filed as a percentage on incomparable bases across funds, so
+  they are deliberately left out rather than shown side by side.
 
 ## Files
 
