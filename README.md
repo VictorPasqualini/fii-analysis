@@ -1,14 +1,16 @@
 # fii-analysis
 
 A single-page tool that turns brokerage account statements (PDF) into a dividend
-report for Brazilian REITs (FIIs) and stocks.
+report for Brazilian REITs (FIIs) and stocks, and a crypto exchange's spot order
+export into a position and profit report.
 
-Statements are parsed in the browser with pdf.js and never leave the machine. The
-only outbound traffic is the ticker list, sent by a small local proxy to a public
-quote API so prices, monthly closes and declared dividends can be filled in
+Documents are parsed in the browser with pdf.js and never leave the machine. The
+only outbound traffic is the list of tickers and pairs, sent by a small local proxy to a
+public quote API so prices, monthly closes and declared dividends can be filled in
 automatically, to the Brazilian securities regulator's open data, for the monthly
-report every fund files, and to the same quote provider's company endpoint, for the
-figures behind a share. No build step, no database, no API key.
+report every fund files, to the same quote provider's company endpoint, for the
+figures behind a share, and to the exchange's public price endpoint, for what a pair is
+worth today. No build step, no database, no API key.
 
 ## What it shows
 
@@ -59,30 +61,43 @@ previous one, yield on the current position, the amount put in at the estimated 
 prices, what the position is worth against that, and the same figure with the income
 added.
 
+Crypto view (from a spot order export, described below): what was put in, what is still
+open at cost and at today's price, the unrealised result on it, the result already
+realised on what was sold, what the exchange rate of the buying currency did to both, and
+the bottom line against the amount put in — followed by one row per asset with quantity,
+average cost, price today and each of those results, and the most recent orders as they
+executed.
+
 ## Usage
 
-Put the statements in `pdfs/` and start the server:
+Put the documents in `pdfs/` and start the server:
 
 ```
 python serve.py
 ```
 
-Open <http://localhost:8000>. Everything in `pdfs/` is read on load; files can also
-be dropped on the page or picked with **Adicionar extrato**. The page is dark, and says
-so through `color-scheme`, so scrollbars and native controls follow.
+Open <http://localhost:8000>. Everything in `pdfs/` is read on load, one level of
+sub-directories included, so documents can be filed per source — `pdfs/broker/`,
+`pdfs/exchange/` — without any configuration. Files can also be dropped on the page or
+picked with **Adicionar extrato**. What a file holds is decided by what matched inside it
+and not by its name or its folder, so every document goes through every parser and lands
+where it belongs. The page is dark, and says so through `color-scheme`, so scrollbars and
+native controls follow.
 
-`serve.py` serves the page and exposes three endpoints, all caching to `.cache/`:
+`serve.py` serves the page and exposes four endpoints, all caching to `.cache/`:
 `/api/quotes?tickers=A,B,C` fetches the current price, 5 years of monthly closes and the
 dividends declared over those years per ticker (30 minutes), `/api/funds?tickers=A,B,C`
-answers with the filings described below (7 days, as the reports are monthly), and
+answers with the filings described below (7 days, as the reports are monthly),
 `/api/stocks?tickers=A,B,C` answers with the company figures behind a share (24 hours, as
-a balance sheet closes once a quarter). Plain `python -m http.server` also works, but
-without prices every yield column stays empty.
+a balance sheet closes once a quarter), and `/api/crypto?tickers=AAABBB,CCCBBB` answers
+with the spot price of each pair (30 minutes, as a price ages like any other quote). Plain
+`python -m http.server` also works, but without prices every yield column stays empty.
 
-Parsed entries stay in `localStorage`, so statements from different periods can be
+Parsed entries stay in `localStorage`, so documents from different periods can be
 added over time to build a longer history. Duplicates are detected by content and
-skipped, so re-reading the same statement is harmless. **Limpar** wipes the stored
-entries.
+skipped, so re-reading the same export is harmless — which matters for order exports,
+where an order placed in one window and filled in the next appears in both. **Limpar**
+wipes everything stored.
 
 ## Adding support for other statement formats
 
@@ -285,6 +300,41 @@ Exact per-ticker buy and sell dates require a different document — a brokerage
 (*nota de corretagem*) or a B3 custody movement report. Both would be parsed by adding
 a rule, as described above.
 
+## Spot orders
+
+A crypto exchange exports its order history as one row per order — when it was placed, the
+pair, the side, what actually filled, at what average price and what that cost — and the
+**Cripto** view is built from those rows alone:
+
+```js
+const ORDER = new RegExp([
+  /^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}/,          // placed at
+  / (\d{5,}) ([A-Z0-9]{5,15})/,                      // order number, pair
+  / [A-Za-z ]+ (BUY|SELL) (?:[\d.]+|-)/,             // type, side, price asked
+  ...
+]);
+```
+
+The pair is never split by hand. The filled amount carries its own asset and the total
+carries the one that paid for it, and that is what tells a position apart from money: an
+asset that ever appears as the paying side of a trade — a stablecoin, the local currency —
+is treated as the currency of the book and not as a position in it, however often it is
+bought.
+
+Only filled orders count; a canceled one reserved money and returned it. The filled rows
+are replayed in the order they **executed**, not in the order they were placed, and each
+asset is carried at average cost, the same convention as the statements: a buy raises the
+quantity and the total cost, a sell removes quantity at the current unit cost and books
+the difference as realised. What is left at the end is the open position, priced at the
+exchange's current price for the same pair, under the same symbols the export uses — so
+nothing has to guess which of the several coins sharing a ticker was traded, or how a
+quote provider happens to spell one this year.
+
+The buying currency is a position of its own against the local one, so the report states
+it separately: the amount put in is measured at the rate paid for the currency when it was
+bought, everything else at the rate today, and the difference between them is reported as
+the exchange-rate share of the result rather than mixed into it.
+
 ## Limitations
 
 - Share counts come from the payment lines themselves, so an asset only appears
@@ -324,14 +374,23 @@ a rule, as described above.
 - Nothing reconstructs a share's dividend history from the statements: a company held for
   years but absent from the loaded period is rated on its declared dividends and on
   today's price, not on what the position actually earned.
+- The order export carries no fee per order, so the real cost of a position is slightly
+  higher and its result slightly lower than reported.
+- Deposits, withdrawals, conversions, rewards and transfers are not in an order export.
+  Only what was bought and sold is, which is why no balance of the buying currency is
+  reconstructed — the report states positions and results, not an account balance.
+- An order export names no rate against the local currency except through the pairs
+  actually traded. When the buying currency was never bought inside the exported window,
+  the amount put in is measured at today's rate.
 
 ## Files
 
 - [index.html](index.html) — page structure
 - [style.css](style.css) — styling
 - [app.js](app.js) — PDF parsing, metrics, rendering
-- [serve.py](serve.py) — static server, quote proxy, regulator filings and company figures
-- `pdfs/` — local folder for statements, ignored by git
+- [serve.py](serve.py) — static server, quote proxy, regulator filings, company figures
+  and spot prices
+- `pdfs/` — local folder for documents, one sub-folder per source, ignored by git
 - `sold.json` — optional list of closed positions, ignored by git
 - `types.json` — optional per-ticker fund type overrides, ignored by git
 

@@ -6,7 +6,8 @@ price, the monthly closes used to price each payment and the dividends the quote
 knows about; /api/funds?tickers=A,B,C answers with net assets, book value per share,
 shareholders and what each fund holds, taken from the monthly reports every Brazilian
 REIT files with the CVM; /api/stocks?tickers=A,B,C answers with the sector and the
-figures behind a company, which no fund filing covers.
+figures behind a company, which no fund filing covers; /api/crypto?tickers=BTCUSDT
+answers with the spot price of a trading pair, asked of the exchange that priced it.
 
     python serve.py [port]
 """
@@ -44,10 +45,12 @@ STOCK_TTL = 24 * 60 * 60  # balance sheets are quarterly; a day is fresh enough
 FII_URL = "https://dados.cvm.gov.br/dados/FII/DOC/INF_MENSAL/DADOS/inf_mensal_fii_{year}.zip"
 FIAGRO_URL = "https://dados.cvm.gov.br/dados/FIAGRO/DOC/INF_MENSAL/DADOS/inf_mensal_fiagro_{month}.zip"
 FUNDS_TTL = 7 * 24 * 60 * 60  # the filings are monthly, and late
+SPOT_URL = "https://api.binance.com/api/v3/ticker/price?symbol={pair}"
+SPOT_TTL = 30 * 60  # a spot price ages like any other quote
 TIMEOUT = 15
 
 _lock = threading.Lock()
-_stores = {"quotes": {}, "profiles": {}, "funds": {}, "stocks": {}}
+_stores = {"quotes": {}, "profiles": {}, "funds": {}, "stocks": {}, "coins": {}}
 _session_lock = threading.Lock()
 _session = None
 
@@ -145,6 +148,13 @@ def fetch_profile(ticker):
 def describe(ticker):
     return {**cached("quotes", CACHE_TTL, ticker, fetch),
             **cached("profiles", PROFILE_TTL, ticker, fetch_profile)}
+
+
+def fetch_coin(pair):
+    """The exchange that exported the orders also prices them, so the pair needs no
+    translation: RONINUSDT is asked for as RONINUSDT."""
+    payload = get_json(SPOT_URL.format(pair=urllib.parse.quote(pair)))
+    return {"price": float(payload["price"])}
 
 
 # ------------------------------------------------------------------ company figures
@@ -460,6 +470,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if self.path.startswith("/api/funds"):
             self.send_json(fundamentals(self.tickers()))
+            return
+        if self.path.startswith("/api/crypto"):
+            pairs = self.tickers()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                prices = pool.map(lambda p: cached("coins", SPOT_TTL, p, fetch_coin), pairs)
+                self.send_json(dict(zip(pairs, prices)))
             return
         if self.path.startswith("/api/stocks"):
             tickers = self.tickers()

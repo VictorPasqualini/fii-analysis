@@ -16,10 +16,13 @@ const STORE = {
   types: 'proventos.types',
   funds: 'proventos.funds',
   stocks: 'proventos.stocks',
+  orders: 'proventos.orders',
+  coins: 'proventos.coins',
 };
 const QUOTE_TTL = 30 * 60 * 1000;
 const FUND_TTL = 7 * 24 * 60 * 60 * 1000;  /* the CVM filings are monthly */
 const STOCK_TTL = 24 * 60 * 60 * 1000;  /* a balance sheet closes once a quarter */
+const SPOT_TTL = 30 * 60 * 1000;
 
 /* Bumped whenever a fetched payload changes shape: a cache filled by an older build
    answers with fields this one reads differently, and it outlives the build by days. */
@@ -53,6 +56,9 @@ let types = read(STORE.types, {});
 let funds = cached(STORE.funds);
 /* What stands behind a share: sector, size, and the ratios a fund filing has no room for. */
 let stocks = cached(STORE.stocks);
+/* Spot orders from an exchange export, and the current price of every pair they name. */
+let orders = read(STORE.orders, []);
+let coins = cached(STORE.coins);
 const ui = { view: 'asset', kind: 'fii', query: '', sort: 'rating', expanded: new Set() };
 
 /* -------------------------------------------------- parsing */
@@ -159,25 +165,71 @@ function parseLines(lines) {
   return { income, notes };
 }
 
+/*
+ * A spot order export reads one row per order: when it was placed, the pair, the side,
+ * what actually filled and what that cost. The pair is never split by hand — the filled
+ * amount carries the base asset and the total carries the one that paid for it, which is
+ * what later tells a position apart from the money used to buy it.
+ */
+const ORDER = new RegExp([
+  /^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}/,          // placed at
+  / (\d{5,}) ([A-Z0-9]{5,15})/,                      // order number, pair
+  / [A-Za-z ]+ (BUY|SELL) (?:[\d.]+|-)/,             // type, side, price asked
+  / [\d.]+[A-Z0-9]{2,10}/,                           // amount asked for
+  / (?:(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})|-)/,    // filled at, a dash until it fills
+  / ([\d.]+)([A-Z0-9]{2,10}) ([\d.]+)/,              // amount filled, asset, average price
+  / ([\d.]+)([A-Z0-9]{2,10}) ([A-Z_]+)$/,            // total, currency, status
+].map((part) => part.source).join(''));
+
+/* Headers, legends and page numbers reach here through the same reader; only rows match. */
+function parseOrders(lines) {
+  return lines
+    .map((line) => ORDER.exec(line.replace(/\s+/g, ' ').trim()))
+    .filter(Boolean)
+    .map((row) => ({
+      at: row[5] ?? `${row[1]} 00:00:00`,
+      order: row[2],
+      pair: row[3],
+      side: row[4],
+      qty: Number(row[6]),
+      asset: row[7],
+      price: Number(row[8]),
+      total: Number(row[9]),
+      money: row[10],
+      status: row[11],
+    }));
+}
+
 /* -------------------------------------------------- ingestion */
 
 const fingerprint = (e) => [e.date, e.kind, e.ticker, e.shares, e.value, e.balance].join('|');
 const noteprint = (n) => [n.date, n.note, n.value].join('|');
+const orderprint = (o) => [o.order, o.at, o.qty, o.total].join('|');
 
+/* Every document goes through every parser: what a file holds is decided by what matched
+   inside it and not by its name, so a statement and an order export can be dropped
+   together and land in the right place. */
 async function ingest(name, data) {
+  const lines = await pdfToLines(data);
   const known = new Set(entries.map(fingerprint));
   const seenNotes = new Set(trades.map(noteprint));
-  const { income, notes } = parseLines(await pdfToLines(data));
+  const seenOrders = new Set(orders.map(orderprint));
+  const { income, notes } = parseLines(lines);
+  const spot = parseOrders(lines);
   const fresh = income.filter((e) => !known.has(fingerprint(e)));
+  const freshOrders = spot.filter((o) => !seenOrders.has(orderprint(o)));
 
   entries = entries.concat(fresh).sort((a, b) => a.date.localeCompare(b.date));
   trades = trades.concat(notes.filter((n) => !seenNotes.has(noteprint(n))))
     .sort((a, b) => a.date.localeCompare(b.date));
-  sources = sources.filter((s) => s.name !== name).concat({ name, count: income.length });
+  orders = orders.concat(freshOrders).sort((a, b) => a.at.localeCompare(b.at));
+  sources = sources.filter((s) => s.name !== name)
+    .concat({ name, count: income.length + spot.length });
   write(STORE.entries, entries);
   write(STORE.trades, trades);
+  write(STORE.orders, orders);
   write(STORE.sources, sources);
-  return fresh.length;
+  return fresh.length + freshOrders.length;
 }
 
 async function ingestFiles(files) {
@@ -191,24 +243,37 @@ async function ingestFiles(files) {
   say(added ? `${added} lançamentos adicionados` : 'Nenhum lançamento novo', 4000);
   loadQuotes();
   loadStocks();
+  loadCoins();
 }
 
-/* Statements dropped in pdfs/ are picked up on load through the directory index. */
-async function ingestFolder() {
+/*
+ * pdfs/ tends to get split by source — a folder per broker or exchange — so the index of
+ * each sub-directory is read as well. One level down is enough, and a link pointing out of
+ * the folder is dropped rather than followed.
+ */
+async function listPdfs(folder, depth = 0) {
   let listing;
   try {
-    const response = await fetch('pdfs/');
-    if (!response.ok) return;
+    const response = await fetch(folder);
+    if (!response.ok) return [];
     listing = await response.text();
-  } catch { return; }
+  } catch { return []; }
 
-  const base = new URL('pdfs/', location.href);
   const links = [...new DOMParser().parseFromString(listing, 'text/html').querySelectorAll('a[href]')]
-    .map((a) => new URL(a.getAttribute('href'), base))
-    .filter((url) => /\.pdf$/i.test(url.pathname));
+    .map((a) => new URL(a.getAttribute('href'), folder))
+    .filter((url) => url.href.startsWith(folder.href));
+  const files = links.filter((url) => /\.pdf$/i.test(url.pathname));
+  if (depth > 0) return files;
+  for (const under of links.filter((url) => url.pathname.endsWith('/'))) {
+    files.push(...await listPdfs(under, depth + 1));
+  }
+  return files;
+}
 
+/* Documents dropped in pdfs/ are picked up on load through the directory index. */
+async function ingestFolder() {
   let added = 0;
-  for (const url of links) {
+  for (const url of await listPdfs(new URL('pdfs/', location.href))) {
     const name = decodeURIComponent(url.pathname.split('/').pop());
     if (sources.some((s) => s.name === name)) continue;
     say(`Lendo ${name}…`);
@@ -302,6 +367,27 @@ async function loadStocks() {
     stocks = keep(STORE.stocks, { ...stocks.data, ...(await response.json()) });
     render();
   } catch { /* dividends and price still rate the share, minus the company */ }
+}
+
+/*
+ * The exchange that exported the orders also prices them, pair by pair and under the same
+ * symbols, so nothing has to guess which of the several coins called TRUMP was traded or
+ * how a quote provider happens to spell Ronin this year.
+ */
+async function loadCoins(force) {
+  const pairs = [...new Set(orders.map((o) => o.pair))];
+  if (!pairs.length) return;
+
+  const stale = Date.now() - coins.at > SPOT_TTL;
+  const missing = pairs.filter((pair) => !coins.data[pair]);
+  if (!force && !stale && !missing.length) return;
+
+  try {
+    const response = await fetch(`api/crypto?tickers=${pairs.join(',')}`);
+    if (!response.ok) throw new Error(String(response.status));
+    coins = keep(STORE.coins, { ...coins.data, ...(await response.json()) });
+    render();
+  } catch { /* the ledger still closes without today's price, minus what is open */ }
 }
 
 /* -------------------------------------------------- model */
@@ -998,6 +1084,110 @@ function summarise() {
   };
 }
 
+/* -------------------------------------------------- crypto */
+
+/*
+ * The orders are replayed in the sequence they executed, at average cost, the same way a
+ * share position is: a buy adds to the quantity and to the cost, a sale realises the
+ * difference against the unit cost and leaves the remaining cost where it was. Sorting by
+ * timestamp instead of by day matters — a sale filled minutes after its own buy would
+ * otherwise be booked first and leave cost sitting under an empty position.
+ */
+function replayOrders() {
+  const filled = orders
+    .filter((order) => order.status === 'FILLED' && order.qty > 0)
+    .slice()
+    .sort((a, b) => a.at.localeCompare(b.at));
+
+  const held = new Map();
+  const bookOf = (order) => {
+    if (!held.has(order.asset)) {
+      held.set(order.asset, {
+        asset: order.asset, pair: order.pair, money: order.money,
+        qty: 0, cost: 0, realized: 0, buys: 0, sells: 0, trades: 0,
+        since: order.at.slice(0, 10), until: order.at.slice(0, 10),
+      });
+    }
+    return held.get(order.asset);
+  };
+
+  for (const order of filled) {
+    const book = bookOf(order);
+    book.trades += 1;
+    book.until = order.at.slice(0, 10);
+    if (order.side === 'BUY') {
+      book.buys += 1;
+      book.qty += order.qty;
+      book.cost += order.total;
+      continue;
+    }
+    const unit = book.qty > 0 ? book.cost / book.qty : 0;
+    const out = Math.min(order.qty, book.qty);
+    book.sells += 1;
+    book.realized += order.total - unit * out;
+    book.qty -= out;
+    book.cost -= unit * out;
+  }
+
+  /* Whatever pays for a trade is money, not a position: the coins are bought with USDT and
+     the USDT itself with reais. What never appears on the paying side is what is held. */
+  return { held, filled, monies: new Set(filled.map((order) => order.money)) };
+}
+
+function cryptoBook() {
+  const { held, filled, monies } = replayOrders();
+  const priceOf = (pair) => coins.data[pair]?.price ?? null;
+
+  const positions = [...held.values()]
+    .filter((book) => !monies.has(book.asset))
+    .map((book) => {
+      const price = priceOf(book.pair);
+      const value = price != null && book.qty > 0 ? book.qty * price : null;
+      const unrealized = value != null ? value - book.cost : null;
+      return {
+        ...book,
+        price,
+        value,
+        unrealized,
+        unit: book.qty > 0 ? book.cost / book.qty : null,
+        result: book.realized + (unrealized ?? 0),
+      };
+    })
+    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0) || b.result - a.result);
+
+  const open = positions.filter((book) => book.qty > 0);
+  const priced = open.filter((book) => book.value != null);
+  const unrealized = priced.length ? priced.reduce((t, b) => t + b.unrealized, 0) : null;
+  const realized = positions.reduce((t, b) => t + b.realized, 0);
+  /* Money bought with money: the rate paid for it is a result of its own, settled before
+     a single coin was picked, and it is measured against the rate of today. */
+  const bridge = [...held.values()].find((book) => monies.has(book.asset) && book.qty > 0);
+  const rate = bridge ? priceOf(bridge.pair) : null;
+  const paid = bridge ? bridge.cost / bridge.qty : null;
+
+  return {
+    positions,
+    holding: open.length,
+    money: positions[0]?.money ?? null,
+    cost: open.reduce((t, b) => t + b.cost, 0),
+    value: priced.reduce((t, b) => t + b.value, 0),
+    partial: priced.length !== open.length,
+    unrealized,
+    realized,
+    result: realized + (unrealized ?? 0),
+    rate,
+    paid,
+    bought: bridge ? bridge.qty : null,
+    entered: bridge ? bridge.cost : null,
+    exchange: bridge && rate != null ? bridge.qty * (rate - paid) : null,
+    trades: filled.length,
+    canceled: orders.length - filled.length,
+    since: filled.length ? filled[0].at.slice(0, 10) : null,
+    until: filled.length ? filled[filled.length - 1].at.slice(0, 10) : null,
+    recent: filled.slice(-12).reverse(),
+  };
+}
+
 /* -------------------------------------------------- formatting */
 
 const MONTH_NAMES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
@@ -1015,6 +1205,12 @@ const plainSigned = (v, digits = 1) => (v == null ? '—'
   : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(digits).replace('.', ',')}%`);
 const CADENCE_NAMES = { 1: 'todo mês', 2: 'a cada dois meses', 3: 'a cada trimestre', 6: 'a cada semestre', 12: 'uma vez por ano' };
 const cadenceName = (months) => CADENCE_NAMES[months] ?? `a cada ${months} meses`;
+/* A coin amount runs from nine hundred thousand PEPE to a hundredth of a BTC, so the
+   decimals follow the size of the number instead of being fixed at two. */
+const amount = (v) => v.toLocaleString('pt-BR', { maximumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 4 : 8 });
+const quoted = (v) => v.toLocaleString('pt-BR',
+  { minimumFractionDigits: 2, maximumFractionDigits: v >= 1 ? 2 : v >= 0.01 ? 4 : 8 });
+const dayLabel = (iso) => iso.split('-').reverse().join('/');
 const dash = '<span class="void">—</span>';
 const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -1041,6 +1237,14 @@ function signed(value, digits = 1) {
   const tone = value > 0.05 ? 'up' : value < -0.05 ? 'down' : 'flat';
   const sign = value > 0.05 ? '+' : value < -0.05 ? '−' : '';
   return `<span class="delta delta--${tone}">${sign}${Math.abs(value).toFixed(digits).replace('.', ',')}%</span>`;
+}
+
+/* A result carries its own sign and colour, as a percentage does. */
+function signedMoney(value, format = money) {
+  if (value == null) return dash;
+  const tone = value > 0 ? 'up' : value < 0 ? 'down' : 'flat';
+  return `<span class="delta delta--${tone}">${
+    value > 0 ? '+' : value < 0 ? '−' : ''}${format(Math.abs(value))}</span>`;
 }
 
 const bookTone = (value) => (value < DEEP_DISCOUNT || value > 1.2 ? 'bad' : value <= 1.02 ? 'good' : 'mid');
@@ -1462,13 +1666,13 @@ function renderAnalysis(assets) {
         resto da carteira — a faixa sozinha achata tudo, e o ranking sozinho sempre coroa
         alguém, por fraco que esteja o conjunto. Depois da soma vêm os descontos e os tetos.
       </p>
-      ${methodTable()}
+      <div class="scroll">${methodTable()}</div>
       <h3>Descontos</h3>
       <p>Saem da nota depois da soma ponderada e podem se acumular.</p>
-      ${riskTable(PENALTIES())}
+      <div class="scroll">${riskTable(PENALTIES())}</div>
       <h3>Tetos</h3>
       <p>Não descontam nada: enquanto o fato valer, a nota não passa daquele valor.</p>
-      ${riskTable(CEILINGS())}
+      <div class="scroll">${riskTable(CEILINGS())}</div>
       <h3>Faixas</h3>
       <p>
         <b>Reforçar</b> de 70 para cima · <b>Manter</b> de 52 a 69 ·
@@ -1612,15 +1816,186 @@ function renderMonths(assets, months) {
     </tr>`;
 }
 
+/*
+ * The exchange prices everything in the currency that bought it; the rate of the pair that
+ * bought that currency turns the ledger back into the one the money came in as, which is
+ * the only footing on which it can be read against the amount put in.
+ */
+function renderCrypto() {
+  const book = cryptoBook();
+  $('#period').textContent = book.since ? `${dayLabel(book.since)} – ${dayLabel(book.until)}` : '';
+
+  if (!book.positions.length) {
+    $('#crypto').innerHTML = `
+      <section class="pane">
+        <h4>Cripto</h4>
+        <p class="pane__note">Nenhuma ordem executada nos arquivos carregados${
+          book.canceled ? ` · ${book.canceled} canceladas` : ''}.</p>
+      </section>`;
+    return;
+  }
+
+  const coin = (value) => `${plain(value)} ${book.money}`;
+  const home = (value) => (book.rate != null ? money(value * book.rate) : coin(value));
+  const homeSigned = (value) => (value == null ? dash
+    : book.rate != null ? signedMoney(value * book.rate) : signedMoney(value, coin));
+
+  const tiles = [];
+  if (book.entered != null) {
+    tiles.push(['Aportado', money(book.entered),
+      `${amount(book.bought)} ${book.money} a ${money(book.paid)}`]);
+  }
+  tiles.push(
+    ['Em aberto', home(book.value),
+      `custo ${coin(book.cost)}${book.partial ? ' · falta cotação' : ''}`],
+    ['Não realizado', homeSigned(book.unrealized),
+      book.unrealized != null ? `${plainSigned(book.unrealized / book.cost * 100)} · ${book.holding} ${
+        book.holding === 1 ? 'posição' : 'posições'}` : 'sem cotação'],
+    ['Realizado', homeSigned(book.realized), `${coin(book.realized)} em vendas`],
+  );
+  if (book.exchange != null) {
+    tiles.push(['Câmbio', signedMoney(book.exchange),
+      `${book.money} a ${money(book.rate)} hoje · custo ${money(book.paid)}`]);
+  }
+  const outcome = book.rate != null && book.exchange != null
+    ? book.result * book.rate + book.exchange : null;
+  tiles.push(['Resultado', outcome != null ? signedMoney(outcome) : homeSigned(book.result),
+    outcome != null && book.entered
+      ? `${plainSigned(outcome / book.entered * 100)} sobre o aportado`
+      : 'moeda e cripto somadas']);
+
+  const rows = book.positions.map((position) => `
+    <tr>
+      <td class="ticker">${position.asset}</td>
+      <td>${position.qty > 0
+        ? '<span class="mark mark--ok">aberta</span>'
+        : '<span class="mark mark--sold">encerrada</span>'}</td>
+      <td class="n">${position.qty > 0 ? amount(position.qty) : dash}</td>
+      <td class="n">${position.unit != null ? quoted(position.unit) : dash}</td>
+      <td class="n">${position.price != null ? quoted(position.price) : dash}</td>
+      <td class="n">${position.qty > 0 ? plain(position.cost) : dash}</td>
+      <td class="n">${position.value != null ? plain(position.value) : dash}</td>
+      <td class="n">${position.unrealized != null ? signedMoney(position.unrealized, plain) : dash}</td>
+      <td class="n">${position.realized ? signedMoney(position.realized, plain) : dash}</td>
+      <td class="n">${signedMoney(position.result, plain)}</td>
+      <td class="n">${position.trades}</td>
+      <td>${dayLabel(position.until)}</td>
+    </tr>`).join('');
+
+  const recent = book.recent.map((order) => `
+    <tr>
+      <td>${dayLabel(order.at.slice(0, 10))}</td>
+      <td class="ticker">${order.pair}</td>
+      <td><span class="delta delta--${order.side === 'BUY' ? 'up' : 'down'}">${
+        order.side === 'BUY' ? 'compra' : 'venda'}</span></td>
+      <td class="n">${amount(order.qty)}</td>
+      <td class="n">${quoted(order.price)}</td>
+      <td class="n">${plain(order.total)}</td>
+    </tr>`).join('');
+
+  $('#crypto').innerHTML = `
+    <div class="tiles">${tiles.map(tile).join('')}</div>
+    <h2 class="cards__title">
+      Posições
+      <span>${book.trades} ordens executadas · valores em ${book.money}</span>
+    </h2>
+    <div class="sheet">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Ativo</th>
+            <th scope="col">Situação</th>
+            <th scope="col" class="n">Quantidade</th>
+            <th scope="col" class="n">Preço médio</th>
+            <th scope="col" class="n">Preço hoje</th>
+            <th scope="col" class="n">Custo</th>
+            <th scope="col" class="n">Valor</th>
+            <th scope="col" class="n">Não realizado</th>
+            <th scope="col" class="n">Realizado</th>
+            <th scope="col" class="n">Resultado</th>
+            <th scope="col" class="n">Ordens</th>
+            <th scope="col">Última</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+        <tfoot>
+          <tr>
+            <th scope="row">Total</th>
+            <td>${book.holding} ${book.holding === 1 ? 'aberta' : 'abertas'}</td>
+            <td></td>
+            <td></td>
+            <td></td>
+            <td class="n">${plain(book.cost)}</td>
+            <td class="n">${plain(book.value)}</td>
+            <td class="n">${signedMoney(book.unrealized, plain)}</td>
+            <td class="n">${signedMoney(book.realized, plain)}</td>
+            <td class="n">${signedMoney(book.result, plain)}</td>
+            <td class="n">${book.trades}</td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <div class="panes">
+      <section class="pane pane--wide">
+        <h4>Últimas ordens</h4>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Data</th>
+                <th scope="col">Par</th>
+                <th scope="col">Lado</th>
+                <th scope="col" class="n">Quantidade</th>
+                <th scope="col" class="n">Preço</th>
+                <th scope="col" class="n">Total</th>
+              </tr>
+            </thead>
+            <tbody>${recent}</tbody>
+          </table>
+        </div>
+      </section>
+      <section class="pane">
+        <h4>O que o relatório não traz</h4>
+        <ul class="notes">
+          <li>${book.canceled} ordens canceladas ficam de fora: só o que executou entra na conta.</li>
+          <li>As taxas de cada ordem não vêm no relatório, então o custo real é um pouco maior
+            e o resultado um pouco menor do que o mostrado.</li>
+          <li>Depósitos, saques, conversões e recompensas não estão aqui: o saldo em
+            ${book.money} não sai deste extrato, apenas o que foi comprado e vendido.</li>
+          <li>Preço de agora e a cotação da moeda vêm da própria corretora, par por par,
+            pelo proxy em <code>serve.py</code>.</li>
+        </ul>
+      </section>
+    </div>`;
+}
+
 function render() {
-  const loaded = entries.length > 0;
-  $('#blank').hidden = loaded;
-  $('#report').hidden = !loaded;
-  $('#sources').textContent = `Extratos (${sources.length})`;
+  const statements = entries.length > 0;
+  const traded = orders.length > 0;
+  $('#blank').hidden = statements || traded;
+  $('#report').hidden = !(statements || traded);
+  $('#sources').textContent = `Arquivos (${sources.length})`;
   $('#sourceList').innerHTML = sources
-    .map((s) => `<li>${escapeHtml(s.name)} · ${s.count} lançamentos</li>`)
+    .map((s) => `<li>${escapeHtml(s.name)} · ${s.count} linhas</li>`)
     .join('');
-  if (!loaded) { $('#period').textContent = ''; return; }
+  if (!statements && !traded) { $('#period').textContent = ''; return; }
+
+  /* A view with nothing behind it is not offered, and never left selected. */
+  const offered = { asset: statements, month: statements, analysis: statements, crypto: traded };
+  const views = [...$('#views').children];
+  views.forEach((button) => { button.hidden = !offered[button.dataset.view]; });
+  if (!offered[ui.view]) ui.view = statements ? 'asset' : 'crypto';
+  views.forEach((button) => button.classList.toggle('is-on', button.dataset.view === ui.view));
+
+  const crypto = ui.view === 'crypto';
+  const explained = ui.view === 'analysis';
+  $('#sheet').hidden = crypto || explained;
+  $('#analysis').hidden = !explained;
+  $('#crypto').hidden = !crypto;
+  /* The statement controls have nothing to filter, sort or add up in the crypto ledger. */
+  ['#summary', '#kinds', '#query', '#sorting'].forEach((id) => { $(id).hidden = crypto; });
+  if (crypto) { renderCrypto(); return; }
 
   const { assets, months, current } = summarise();
   $('#period').textContent = `${monthLabel(months[0])} – ${monthLabel(current)}`;
@@ -1629,10 +2004,6 @@ function render() {
     .filter((a) => ui.kind === 'all' || a.class === ui.kind)
     .filter((a) => a.ticker.includes(ui.query.toUpperCase()))
     .sort((a, b) => (a.sold ? 1 : 0) - (b.sold ? 1 : 0) || SORTERS[ui.sort](a, b));
-
-  const explained = ui.view === 'analysis';
-  $('#sheet').hidden = explained;
-  $('#analysis').hidden = !explained;
 
   renderSummary(visible, months, current);
   $('#foot').innerHTML = '';
@@ -1654,15 +2025,17 @@ $('#file').addEventListener('change', (event) => {
   event.target.value = '';
 });
 
-$('#refresh').addEventListener('click', () => loadQuotes(true));
+$('#refresh').addEventListener('click', () => { loadQuotes(true); loadCoins(true); });
 
 $('#reset').addEventListener('click', () => {
   if (!confirm('Apagar os lançamentos salvos neste navegador?')) return;
   entries = [];
   trades = [];
+  orders = [];
   sources = [];
   write(STORE.entries, entries);
   write(STORE.trades, trades);
+  write(STORE.orders, orders);
   write(STORE.sources, sources);
   render();
 });
@@ -1704,7 +2077,6 @@ $('#views').addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
   ui.view = button.dataset.view;
-  [...event.currentTarget.children].forEach((b) => b.classList.toggle('is-on', b === button));
   render();
 });
 
@@ -1738,5 +2110,7 @@ render();
 loadQuotes();
 loadFunds();
 loadStocks();
+loadCoins();
 Promise.all([loadSold(), loadTypes()]).then(render);
-ingestFolder().then(() => Promise.all([loadQuotes(), loadFunds(), loadStocks()]));
+ingestFolder()
+  .then(() => Promise.all([loadQuotes(), loadFunds(), loadStocks(), loadCoins()]));
