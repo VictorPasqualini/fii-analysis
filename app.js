@@ -620,6 +620,7 @@ function renderSummary(assets, months, current) {
   const alerts = assets.filter((a) => a.state !== 'ok' && a.state !== 'sold').length;
   const closed = assets.filter((a) => a.sold).length;
 
+  const estimated = !assets.some((a) => a.cost && !a.costEstimated);
   const cells = [
     ['Recebido', money(total),
       `${months.length} ${months.length > 1 ? 'meses' : 'mês'} · ${assets.filter((a) => !a.sold).length} ativos${
@@ -628,15 +629,19 @@ function renderSummary(assets, months, current) {
     [monthLabel(current), money(inMonth), `${signed(inPrevious ? (inMonth / inPrevious - 1) * 100 : null)} vs. ${monthLabel(previous)}`],
     ['Yield do mês', position ? percent((inMonth / position) * 100) : dash,
       position ? `posição ${money(position)}` : 'sem cotação'],
-    ['Valorização', start ? signed((position / start - 1) * 100) : dash, `desde ${monthLabel(months[0])}`],
-    ['Alertas', String(alerts), alerts ? 'sem pagamento no mês' : 'todos em dia'],
   ];
 
   if (invested) {
-    const estimated = !assets.some((a) => a.cost && !a.costEstimated);
-    cells.push(['Ganho sobre custo', signed((position / invested - 1) * 100),
-      `${money(position - invested + total)} com proventos${estimated ? ' · custo estimado' : ''}`]);
+    cells.push(
+      ['Investido', money(invested), `posição hoje ${money(position)}${estimated ? ' · custo estimado' : ''}`],
+      ['Valorização', money(position - invested), signed((position / invested - 1) * 100)],
+      ['Ganho total', money(position - invested + total), `valorização + ${money(total)} de proventos`],
+    );
+  } else {
+    cells.push(['Valorização', start ? signed((position / start - 1) * 100) : dash, `desde ${monthLabel(months[0])}`]);
   }
+
+  cells.push(['Alertas', String(alerts), alerts ? 'sem pagamento no mês' : 'todos em dia']);
 
   $('#summary').innerHTML = cells
     .map(([term, value, note]) => `<div><dt>${term}</dt><dd>${value}<span>${note}</span></dd></div>`)

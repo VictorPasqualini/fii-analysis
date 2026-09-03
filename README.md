@@ -30,9 +30,10 @@ months a fund skipped marked explicitly, totals per month for the whole portfoli
 yield change against the previous month and against the start, and a row with the net
 cash of the brokerage notes settled in each month.
 
-Portfolio cards: income received, monthly average and median, current month against
-the previous one, yield on the current position, and price appreciation since the
-start of the period.
+Portfolio cards: income received, monthly average and median, current month against the
+previous one, yield on the current position, the amount put in at the estimated purchase
+prices, what the position is worth against that, and the same figure with the income
+added.
 
 ## Usage
 
