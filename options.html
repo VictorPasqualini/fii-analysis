@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070911">
+<title>Proventos · Opções</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-page="options">
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="index.html">
+      <img class="brand-mark" src="logo.svg" alt="" width="34" height="34">
+      <span class="brand-text"><strong>Proventos</strong><span>mesa</span></span>
+    </a>
+
+    <nav class="nav" aria-label="Seções">
+      <a class="nav-item" href="index.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3h7a1 1 0 0 1 1 1v12zM7 7h2v2H7zm0 4h2v2H7zm0 4h2v2H7zm8-4h2v2h-2zm0 4h2v2h-2z"/></svg>
+        <span>FII</span>
+      </a>
+      <a class="nav-item" href="crypto.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 21.4 12 12 22.2 2.6 12z"/></svg>
+        <span>Cripto</span>
+      </a>
+      <a class="nav-item" href="options.html" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4 3.5 9H6v11h2V9h2.5zm10 16-3.5-5H16V4h2v11h2.5z"/></svg>
+        <span>Opções</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="status-line"><i class="dot" id="dotData"></i>Dados<b id="dotDataNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotWatch"></i>Vigia<b id="dotWatchNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotFeed"></i>MT5<b id="dotFeedNote"></b></div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <header class="bar">
+      <div class="bar__id">
+        <span class="bar__title">Venda de put</span>
+        <span class="bar__meta" id="period"></span>
+      </div>
+      <div class="bar__tools">
+        <span class="hint" id="status" role="status" aria-live="polite"></span>
+        <button type="button" class="button" id="refresh">Atualizar</button>
+      </div>
+    </header>
+
+    <section id="options">
+      <dl class="summary" id="optionSummary"></dl>
+
+      <div class="controls">
+        <div class="segmented" id="optViews" role="group" aria-label="Visão">
+          <button type="button" data-optview="board" class="is-on">Quadro</button>
+          <button type="button" data-optview="calc">Calculadora</button>
+          <button type="button" data-optview="book">Posições</button>
+          <button type="button" data-optview="guide">Guia</button>
+        </div>
+        <div class="segmented" id="unders" role="group" aria-label="Ativo"></div>
+        <input type="search" id="addUnder" placeholder="+ ativo" aria-label="Seguir outro ativo"
+               spellcheck="false" autocomplete="off">
+      </div>
+
+      <div class="controls" id="optFilters">
+        <label class="field field--tight">
+          Vencimento
+          <select id="expiry"></select>
+        </label>
+        <div class="segmented" id="bands" role="group" aria-label="Faixa de delta">
+          <button type="button" data-band="safe">Δ até 0,15</button>
+          <button type="button" data-band="mid">0,15 a 0,30</button>
+          <button type="button" data-band="deep">acima de 0,30</button>
+          <button type="button" data-band="all" class="is-on">Todas</button>
+        </div>
+        <label class="check"><input type="checkbox" id="liquid" checked> Só com negócio</label>
+        <label class="field">
+          Ordenar
+          <select id="optSort">
+            <option value="annual">Retorno anualizado</option>
+            <option value="delta">Delta</option>
+            <option value="premium">Prêmio</option>
+            <option value="strike">Strike</option>
+            <option value="expiry">Vencimento</option>
+            <option value="liquidity">Liquidez</option>
+          </select>
+        </label>
+      </div>
+
+      <section class="panes" id="optChart" hidden>
+        <section class="pane pane--wide">
+          <h4>Retorno anualizado por strike</h4>
+          <div class="chart-wrap">
+            <canvas id="strikeChart" height="184"></canvas>
+            <div class="chart-tip" id="strikeTip" hidden></div>
+          </div>
+          <div class="chart-legend">
+            <i class="is-accent">Anualizado por strike</i>
+            <i class="is-up">Δ até 0,15</i>
+            <i class="is-hold">Δ 0,15 a 0,30</i>
+            <i class="is-down">Δ acima de 0,30</i>
+            <i class="is-faint" id="strikeLiveKey" hidden>Ação hoje</i>
+          </div>
+        </section>
+        <section class="pane">
+          <h4>O que o quadro está dizendo</h4>
+          <div id="boardRead"></div>
+        </section>
+      </section>
+
+      <div class="sheet" id="optSheet"></div>
+
+      <section id="optCalc" hidden>
+        <div class="controls">
+          <label class="field field--tight">
+            Série
+            <select id="calcSeries"></select>
+          </label>
+          <div class="segmented" id="calcSide" role="group" aria-label="Lado">
+            <button type="button" data-side="sell" class="is-on">Vender</button>
+            <button type="button" data-side="buy">Comprar</button>
+          </div>
+          <label class="field field--tight">
+            Quantidade
+            <input type="number" class="cost" id="calcQty" min="1" step="100" value="100">
+          </label>
+          <label class="field field--tight">
+            Prêmio
+            <input type="number" class="cost" id="calcPremium" min="0" step="0.01">
+          </label>
+          <label class="field field--tight">
+            Custos
+            <input type="number" class="cost" id="calcFees" min="0" step="0.01" value="0">
+          </label>
+          <label class="field field--tight">
+            Aberta em
+            <input type="date" id="calcAt">
+          </label>
+          <button type="button" class="button button--ghost" id="calcKeep">Registrar operação</button>
+        </div>
+        <div id="calcOut"></div>
+      </section>
+
+      <section id="optBook" hidden>
+        <div class="controls" id="optAlerts">
+          <label class="check">
+            <input type="checkbox" id="alertOn"> Avisar no WhatsApp
+          </label>
+          <label class="field field--tight">
+            Gatilho
+            <input type="number" class="cost" id="alertAt" min="1" max="300" step="5" value="50">
+            <span class="void">% do prêmio</span>
+          </label>
+          <label class="field field--tight">
+            Delta limite
+            <input type="number" class="cost" id="alertCeil" min="0.05" max="0.95" step="0.05" value="0.45">
+            <span class="void">avisa para rolar</span>
+          </label>
+          <span class="void" id="alertNote"></span>
+        </div>
+        <div id="optBookOut"></div>
+      </section>
+      <section class="analysis" id="optGuide" hidden></section>
+
+      <footer class="foot">
+        <p>
+          As séries vêm do arquivo de fechamento que a B3 publica a cada pregão: só o que
+          negociou naquele dia está lá, e é de lá que saem o <b>strike</b>, o
+          <b>vencimento</b>, o último negócio e as melhores ofertas de compra e venda. O
+          preço da ação no topo é o de agora, pelo mesmo proxy que cota o resto do site; o
+          prêmio é o do fechamento. A B3 não publica delta, então ele é calculado aqui:
+          Black-Scholes, com a volatilidade implícita tirada do prêmio de cada série no
+          fechamento e o delta recalculado com o preço de agora e os dias úteis que ainda
+          faltam — contados como a B3 conta, sem fim de semana e sem feriado. Série que não
+          formou preço herda a volatilidade mediana do seu vencimento e aparece marcada como
+          estimada. O juro do modelo é o CDI do dia, do Banco Central. O prêmio usado é o
+          meio entre compra e venda quando as duas pontas existem, e o último negócio quando
+          não existem — em série parada, esse último negócio pode ser de outro dia e o
+          retorno dele não é executável. <b>Retorno</b> é prêmio sobre strike, o que entra no
+          bolso contra o capital que a venda descoberta compromete; <b>anualizado</b>
+          recompõe esse retorno em 252 dias úteis. <b>Entrada</b> é strike menos prêmio: o
+          preço efetivo da ação se a put for exercida. As posições abertas ficam em
+          <code>data/trades.json</code>, no servidor, e o vigia as acompanha mesmo com o
+          navegador fechado. Nada aqui é recomendação, e o delta é um modelo, não a
+          probabilidade real de exercício.
+        </p>
+      </footer>
+    </section>
+  </main>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

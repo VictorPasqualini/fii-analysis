@@ -3,116 +3,164 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0e1116">
+<meta name="theme-color" content="#070911">
 <title>Proventos</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650&display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body data-page="report">
-<header class="bar">
-  <div class="bar__id">
-    <span class="bar__title">Proventos</span>
-    <nav class="tabs" aria-label="Seções">
-      <a href="index.html" aria-current="page">Extratos</a>
-      <a href="crypto.html">Cripto</a>
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="index.html">
+      <img class="brand-mark" src="logo.svg" alt="" width="34" height="34">
+      <span class="brand-text"><strong>Proventos</strong><span>mesa</span></span>
+    </a>
+
+    <nav class="nav" aria-label="Seções">
+      <a class="nav-item" href="index.html" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3h7a1 1 0 0 1 1 1v12zM7 7h2v2H7zm0 4h2v2H7zm0 4h2v2H7zm8-4h2v2h-2zm0 4h2v2h-2z"/></svg>
+        <span>FII</span>
+      </a>
+      <a class="nav-item" href="crypto.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 21.4 12 12 22.2 2.6 12z"/></svg>
+        <span>Cripto</span>
+      </a>
+      <a class="nav-item" href="options.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4 3.5 9H6v11h2V9h2.5zm10 16-3.5-5H16V4h2v11h2.5z"/></svg>
+        <span>Opções</span>
+      </a>
     </nav>
-    <span class="bar__meta" id="period"></span>
-  </div>
-  <div class="bar__tools">
-    <span class="hint" id="status" role="status" aria-live="polite"></span>
-    <button type="button" class="button button--ghost" id="refresh">Cotações</button>
-    <label class="button">
-      <input type="file" id="file" accept="application/pdf" multiple>
-      Adicionar extrato
-    </label>
-    <button type="button" class="button button--ghost" id="reset">Limpar</button>
-  </div>
-</header>
 
-<main class="page">
-  <section class="blank" id="blank" hidden>
-    <h1>Nenhum extrato carregado</h1>
-    <p>
-      Coloque os PDFs em <code>pdfs/</code> — em subpastas por corretora, se preferir — e
-      recarregue a página, ou arraste os arquivos para cá. A leitura acontece no navegador.
-      Relatório de ordens spot é reconhecido pelo conteúdo e aparece em
-      <a href="crypto.html">Cripto</a>.
-    </p>
-  </section>
-
-  <section id="report" hidden>
-    <dl class="summary" id="summary"></dl>
-
-    <div class="controls">
-      <div class="segmented" id="views" role="group" aria-label="Visão">
-        <button type="button" data-view="asset" class="is-on">Por ativo</button>
-        <button type="button" data-view="month">Por mês</button>
-        <button type="button" data-view="analysis">Análise</button>
-      </div>
-      <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
-        <button type="button" data-kind="fii" class="is-on">FIIs</button>
-        <button type="button" data-kind="acao">Ações</button>
-        <button type="button" data-kind="all">Tudo</button>
-      </div>
-      <input type="search" id="query" placeholder="Ticker" aria-label="Filtrar por ticker" spellcheck="false">
-      <label class="field" id="sorting">
-        Ordenar
-        <select id="sort">
-          <option value="rating">Avaliação</option>
-          <option value="total">Recebido</option>
-          <option value="dy">DY do mês</option>
-          <option value="dyAvg">DY médio</option>
-          <option value="cost">vs. compra</option>
-          <option value="dyChange">DY vs. anterior</option>
-          <option value="status">Situação</option>
-          <option value="segment">Tipo</option>
-          <option value="size">Patrimônio</option>
-          <option value="ticker">Ticker</option>
-        </select>
-      </label>
+    <div class="sidebar-foot">
+      <div class="status-line"><i class="dot" id="dotData"></i>Dados<b id="dotDataNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotWatch"></i>Vigia<b id="dotWatchNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotFeed"></i>MT5<b id="dotFeedNote"></b></div>
     </div>
+  </aside>
 
-    <div class="sheet" id="sheet">
-      <table>
-        <thead id="head"></thead>
-        <tbody id="rows"></tbody>
-        <tfoot id="foot"></tfoot>
-      </table>
-    </div>
+  <main class="content">
+    <header class="bar">
+      <div class="bar__id">
+        <span class="bar__title">Proventos recebidos</span>
+        <span class="bar__meta" id="period"></span>
+      </div>
+      <div class="bar__tools">
+        <span class="hint" id="status" role="status" aria-live="polite"></span>
+        <button type="button" class="button button--ghost" id="refresh">Cotações</button>
+        <label class="button">
+          <input type="file" id="file" accept="application/pdf" multiple>
+          Adicionar extrato
+        </label>
+        <button type="button" class="button button--ghost" id="reset">Limpar</button>
+      </div>
+    </header>
 
-    <section class="analysis" id="analysis" hidden></section>
-
-    <footer class="foot">
+    <section class="blank" id="blank" hidden>
+      <h1>Nenhum extrato carregado</h1>
       <p>
-        Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
-        cada mês usa o fechamento daquele mês. O extrato não traz preço de compra: o preço
-        médio é estimado pela cotação da janela em que a quantidade de cotas mudou, e pode
-        ser ajustado na linha expandida. A avaliação pontua regularidade, renda, tendência,
-        preço de entrada e porte, e desconta os riscos que o próprio balanço do fundo declara
-        — concentração em crédito, alavancagem, obras, títulos vencidos e valor patrimonial
-        em queda. Não olha vacância nem contrato, e não é recomendação. Venda não aparece no
-        extrato: marque <b>Posição vendida</b> na linha expandida, ou liste os tickers em
-        <code>sold.json</code>. O tipo (papel, tijolo, agro, FoF) vem do nome do fundo e do
-        setor informado pela API; o que não for reconhecido fica sem classificação e pode ser
-        definido em <code>types.json</code>. Patrimônio líquido, valor patrimonial da cota,
-        número de cotistas e a carteira declarada — CRI, LCI, debêntures, imóveis, cotas de
-        outros fundos — vêm do informe mensal que cada fundo entrega à CVM, junto de
-        alavancagem, obras e a variação do valor patrimonial da cota. O porte entra na nota,
-        e fundo com menos de R$ 100 milhões é limitado nela. Ação é avaliada pelos mesmos
-        cinco eixos, com os números da empresa no lugar do informe — setor, valor de mercado,
-        P/L, P/VP, payout, retorno sobre o patrimônio, margem e dívida — e a frequência de
-        pagamento vem dos dividendos declarados: quem paga por trimestre não é cobrado por
-        um mês sem provento. A aba <b>Análise</b> explica peso por peso como a nota sai e
-        mostra, ativo por ativo, o que cada sinal lê. Ordem de cripto não entra em nada
-        disso: o relatório de ordens spot tem tela própria em
+        Coloque os PDFs em <code>pdfs/</code> — em subpastas por corretora, se preferir — e
+        recarregue a página, ou arraste os arquivos para cá. A leitura acontece no navegador.
+        Relatório de ordens spot é reconhecido pelo conteúdo e aparece em
         <a href="crypto.html">Cripto</a>.
       </p>
-      <details>
-        <summary id="sources">Extratos</summary>
-        <ul id="sourceList"></ul>
-      </details>
-    </footer>
-  </section>
-</main>
+    </section>
+
+    <section id="report" hidden>
+      <dl class="summary" id="summary"></dl>
+
+      <div class="panes" id="reportChart">
+        <section class="pane pane--wide">
+          <h4>Recebido por mês</h4>
+          <div class="chart-wrap">
+            <canvas id="incomeChart" height="196"></canvas>
+            <div class="chart-tip" id="incomeTip" hidden></div>
+          </div>
+          <div class="chart-legend">
+            <i class="is-accent">Recebido no mês</i>
+            <i class="is-up">Mês corrente</i>
+            <i class="is-faint">Média do período</i>
+          </div>
+        </section>
+        <section class="pane">
+          <h4>De onde veio a renda</h4>
+          <div id="incomeMix"></div>
+        </section>
+      </div>
+
+      <div class="controls">
+        <div class="segmented" id="views" role="group" aria-label="Visão">
+          <button type="button" data-view="asset" class="is-on">Por ativo</button>
+          <button type="button" data-view="month">Por mês</button>
+          <button type="button" data-view="analysis">Análise</button>
+        </div>
+        <div class="segmented" id="kinds" role="group" aria-label="Classe de ativo">
+          <button type="button" data-kind="fii" class="is-on">FIIs</button>
+          <button type="button" data-kind="acao">Ações</button>
+          <button type="button" data-kind="all">Tudo</button>
+        </div>
+        <input type="search" id="query" placeholder="Ticker" aria-label="Filtrar por ticker" spellcheck="false">
+        <label class="field" id="sorting">
+          Ordenar
+          <select id="sort">
+            <option value="rating">Avaliação</option>
+            <option value="total">Recebido</option>
+            <option value="dy">DY do mês</option>
+            <option value="dyAvg">DY médio</option>
+            <option value="cost">vs. compra</option>
+            <option value="dyChange">DY vs. anterior</option>
+            <option value="status">Situação</option>
+            <option value="segment">Tipo</option>
+            <option value="size">Patrimônio</option>
+            <option value="ticker">Ticker</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="sheet" id="sheet">
+        <table>
+          <thead id="head"></thead>
+          <tbody id="rows"></tbody>
+          <tfoot id="foot"></tfoot>
+        </table>
+      </div>
+
+      <section class="analysis" id="analysis" hidden></section>
+
+      <footer class="foot">
+        <p>
+          Cotações e fechamentos mensais vêm do proxy em <code>serve.py</code>; o yield de
+          cada mês usa o fechamento daquele mês. O extrato não traz preço de compra: o preço
+          médio é estimado pela cotação da janela em que a quantidade de cotas mudou, e pode
+          ser ajustado na linha expandida. A avaliação pontua regularidade, renda, tendência,
+          preço de entrada e porte, e desconta os riscos que o próprio balanço do fundo declara
+          — concentração em crédito, alavancagem, obras, títulos vencidos e valor patrimonial
+          em queda. Não olha vacância nem contrato, e não é recomendação. Venda não aparece no
+          extrato: marque <b>Posição vendida</b> na linha expandida, ou liste os tickers em
+          <code>sold.json</code>. O tipo (papel, tijolo, agro, FoF) vem do nome do fundo e do
+          setor informado pela API; o que não for reconhecido fica sem classificação e pode ser
+          definido em <code>types.json</code>. Patrimônio líquido, valor patrimonial da cota,
+          número de cotistas e a carteira declarada — CRI, LCI, debêntures, imóveis, cotas de
+          outros fundos — vêm do informe mensal que cada fundo entrega à CVM, junto de
+          alavancagem, obras e a variação do valor patrimonial da cota. O porte entra na nota,
+          e fundo com menos de R$ 100 milhões é limitado nela. Ação é avaliada pelos mesmos
+          cinco eixos, com os números da empresa no lugar do informe — setor, valor de mercado,
+          P/L, P/VP, payout, retorno sobre o patrimônio, margem e dívida — e a frequência de
+          pagamento vem dos dividendos declarados: quem paga por trimestre não é cobrado por
+          um mês sem provento. A aba <b>Análise</b> explica peso por peso como a nota sai e
+          mostra, ativo por ativo, o que cada sinal lê. Ordem de cripto não entra em nada
+          disso: o relatório de ordens spot tem tela própria em
+          <a href="crypto.html">Cripto</a>.
+        </p>
+        <details>
+          <summary id="sources">Extratos</summary>
+          <ul id="sourceList"></ul>
+        </details>
+      </footer>
+    </section>
+  </main>
+</div>
 
 <div class="drop" id="drop" hidden><span>Solte os PDFs</span></div>
 

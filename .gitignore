@@ -23,3 +23,8 @@ __pycache__/
 # closed positions, personal
 sold.json
 types.json
+notify.json
+mt5.json
+
+# the option ledger: open positions, personal
+data/

@@ -7,8 +7,11 @@
  * Both screens run this same file and share what was parsed, so a document dropped on
  * either one lands where its content belongs. The page says which screen it is.
  */
-pdfjsLib.GlobalWorkerOptions.workerSrc =
-  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+/* The options screen reads no document, so the page does not load the PDF library. */
+if (typeof pdfjsLib !== 'undefined') {
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+}
 
 const STORE = {
   entries: 'proventos.entries',
@@ -22,11 +25,18 @@ const STORE = {
   stocks: 'proventos.stocks',
   orders: 'proventos.orders',
   coins: 'proventos.coins',
+  options: 'proventos.options',
+  ivRank: 'proventos.ivrank',
+  watch: 'proventos.watch',
+  optionTrades: 'proventos.optionTrades',
+  optionAlerts: 'proventos.optionAlerts',
 };
 const QUOTE_TTL = 30 * 60 * 1000;
 const FUND_TTL = 7 * 24 * 60 * 60 * 1000;  /* the CVM filings are monthly */
 const STOCK_TTL = 24 * 60 * 60 * 1000;  /* a balance sheet closes once a quarter */
 const SPOT_TTL = 30 * 60 * 1000;
+const OPTION_TTL = 60 * 60 * 1000;  /* B3 publishes one option file per session */
+const IV_RANK_TTL = 12 * 60 * 60 * 1000;  /* a year of sessions gains one a day */
 
 /* Bumped whenever a fetched payload changes shape: a cache filled by an older build
    answers with fields this one reads differently, and it outlives the build by days. */
@@ -63,10 +73,33 @@ let stocks = cached(STORE.stocks);
 /* Spot orders from an exchange export, and the current price of every pair they name. */
 let orders = read(STORE.orders, []);
 let coins = cached(STORE.coins);
+/* Which shares the options screen follows, and the put series B3 last listed for them. */
+const WATCHED = ['ITSA4', 'PETR4', 'ITUB4', 'CMIG4'];
+let watch = read(STORE.watch, WATCHED);
+/* Options sold or bought, as recorded by hand: the broker has no export this reads. */
+let optionTrades = read(STORE.optionTrades, []);
+/* When to be told a position has paid, and what the watcher on the server answered last. */
+/* Mirrors the watcher's own defaults: half the premium earned, and the delta at which a
+   sold put stops being a rental and starts being a bet on the share. */
+const ALERT_DEFAULTS = { on: false, trigger: 0.5, ceiling: 0.45 };
+let alerts = read(STORE.optionAlerts, { ...ALERT_DEFAULTS });
+let alertState = null;
+/* Share prices of the minute. Nothing here outlives the tab: it is a price, not a record. */
+let spots = { at: 0, data: {} };
+/* The option's own price, when a MetaTrader 5 terminal is feeding mt5feed.py. */
+let seriesQuotes = { at: 0, data: {}, feed: null };
+let chains = cached(STORE.options);
+/* Where today's implied volatility sits inside its own year, share by share. */
+let ivRank = cached(STORE.ivRank);
 const PAGE = document.body.dataset.page;
 const ui = {
   view: PAGE === 'crypto' ? 'positions' : 'asset',
   kind: 'fii', query: '', sort: 'rating', expanded: new Set(),
+  /* the options screen: which share, which expiration, and how far out of the money */
+  under: watch[0], expiry: '', band: 'all', liquid: true, optSort: 'annual',
+  optView: 'board',
+  /* the deal being simulated; a premium of null means the board's own is still standing */
+  calc: { series: '', side: 'sell', qty: 100, premium: null, fees: 0 },
 };
 
 /* -------------------------------------------------- parsing */
@@ -327,8 +360,8 @@ async function loadTypes() {
   } catch { /* no file, no change */ }
 }
 
-async function loadQuotes(force) {
-  const tickers = [...new Set(entries.map((e) => e.ticker))];
+async function loadQuotes(force, list) {
+  const tickers = list ?? [...new Set(entries.map((e) => e.ticker))];
   if (!tickers.length) return;
 
   const stale = Date.now() - quotes.at > QUOTE_TTL;
@@ -365,10 +398,11 @@ async function loadFunds() {
   } catch { /* the report works without the filings, minus the size of each fund */ }
 }
 
-/* A share files no monthly report; the quote API is where the company behind it is. */
-async function loadStocks() {
+/* A share files no monthly report; the quote API is where the company behind it is.
+   The options screen asks for its own underlyings, which are shares nobody may hold. */
+async function loadStocks(only) {
   const held = new Set(entries.map((e) => e.ticker));
-  const tickers = [...held].filter((ticker) => classOf(ticker, held) === 'acao');
+  const tickers = only ?? [...held].filter((ticker) => classOf(ticker, held) === 'acao');
   if (!tickers.length) return;
 
   const stale = Date.now() - stocks.at > STOCK_TTL;
@@ -402,6 +436,53 @@ async function loadCoins(force) {
     coins = keep(STORE.coins, { ...coins.data, ...(await response.json()) });
     render();
   } catch { /* the ledger still closes without today's price, minus what is open */ }
+}
+
+/*
+ * Strike and expiration are not in any quote API for this market: they are in the file
+ * B3 publishes after each session, and the proxy reads it. One request covers every
+ * followed share, because one file answers for all of them.
+ */
+async function loadOptions(force) {
+  const wanted = chainTickers();
+  if (!wanted.length) return;
+
+  const stale = Date.now() - chains.at > OPTION_TTL;
+  const missing = wanted.filter((ticker) => !chains.data[ticker]);
+  if (!force && !stale && !missing.length) return;
+
+  say('Buscando opções…');
+  try {
+    const response = await fetch(`api/options?tickers=${wanted.join(',')}`);
+    if (!response.ok) throw new Error(String(response.status));
+    chains = keep(STORE.options, { ...chains.data, ...(await response.json()) });
+    render();
+    say('Opções atualizadas', 4000);
+  } catch {
+    say('Opções indisponíveis — inicie com python serve.py', 8000);
+  }
+}
+
+/*
+ * A premium is only expensive against what the same share usually charges, so the rank
+ * comes from a year of its own closes — the whole yearly file the exchange publishes,
+ * read once on the server and kept for half a day. The board works without it: a missing
+ * rank drops the card, it never blocks the chain.
+ */
+async function loadIvRank(force) {
+  const wanted = chainTickers();
+  if (!wanted.length) return;
+
+  const stale = Date.now() - ivRank.at > IV_RANK_TTL;
+  const missing = wanted.filter((ticker) => !ivRank.data[ticker]);
+  if (!force && !stale && !missing.length) return;
+
+  try {
+    const response = await fetch(`api/ivrank?tickers=${wanted.join(',')}`);
+    if (!response.ok) throw new Error(String(response.status));
+    ivRank = keep(STORE.ivRank, { ...ivRank.data, ...(await response.json()) });
+    render();
+  } catch { /* the board prices without it, minus whether the price is dear */ }
 }
 
 /* -------------------------------------------------- model */
@@ -1202,12 +1283,167 @@ function cryptoBook() {
   };
 }
 
+/* -------------------------------------------------- options */
+
+/*
+ * Sessions B3 does not hold. Everything an option is worth counts business days, not
+ * calendar ones — the days until expiry, the annualised return, the time in the model —
+ * and a holiday is not one of them.
+ */
+const B3_CLOSED = new Set([
+  '2026-01-01', '2026-02-16', '2026-02-17', '2026-04-03', '2026-04-21', '2026-05-01',
+  '2026-06-04', '2026-09-07', '2026-10-12', '2026-11-02', '2026-11-20', '2026-12-24',
+  '2026-12-25', '2026-12-31',
+  '2027-01-01', '2027-02-08', '2027-02-09', '2027-03-26', '2027-04-21', '2027-05-01',
+  '2027-05-27', '2027-09-07', '2027-10-12', '2027-11-02', '2027-11-15', '2027-11-20',
+  '2027-12-24', '2027-12-25', '2027-12-31',
+  '2028-01-01', '2028-02-28', '2028-02-29', '2028-04-14', '2028-04-21', '2028-05-01',
+  '2028-06-15', '2028-09-07', '2028-10-12', '2028-11-02', '2028-11-15', '2028-11-20',
+  '2028-12-25', '2028-12-29',
+]);
+const YEAR = 252;
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+/* From one date, not counting it, to another, counting it: the way B3 quotes the term. */
+function workdays(from, to) {
+  if (!from || !to || to <= from) return 0;
+  const cursor = new Date(`${from}T12:00:00Z`);
+  const end = new Date(`${to}T12:00:00Z`);
+  let days = 0;
+  while (cursor < end) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const weekday = cursor.getUTCDay();
+    if (weekday !== 0 && weekday !== 6 && !B3_CLOSED.has(cursor.toISOString().slice(0, 10))) {
+      days++;
+    }
+  }
+  return days;
+}
+
+/* Cumulative normal, Zelen & Severo 26.2.17: seven digits, more than a delta needs. */
+function normalCdf(x) {
+  if (x < 0) return 1 - normalCdf(-x);
+  const t = 1 / (1 + 0.2316419 * x);
+  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937
+    + t * (-1.821255978 + t * 1.330274429))));
+  return 1 - (Math.exp((-x * x) / 2) / Math.sqrt(2 * Math.PI)) * poly;
+}
+
+const d1of = (spot, strike, rate, vol, time) =>
+  (Math.log(spot / strike) + (rate + (vol * vol) / 2) * time) / (vol * Math.sqrt(time));
+
+/*
+ * A European put under Black-Scholes. The series B3 lists on shares are American and
+ * worth a shade more, and a dividend inside the window moves both sides — but B3 adjusts
+ * these strikes for dividends, and over the weeks a sold put lives that gap shifts the
+ * delta far less than the choice of strike does.
+ */
+function putPrice(spot, strike, rate, vol, time) {
+  if (!(time > 0) || !(vol > 0)) return Math.max(strike - spot, 0);
+  const d1 = d1of(spot, strike, rate, vol, time);
+  const d2 = d1 - vol * Math.sqrt(time);
+  return strike * Math.exp(-rate * time) * normalCdf(-d2) - spot * normalCdf(-d1);
+}
+
+/* The volatility at which the model agrees with what the series actually traded for.
+   Bisection: the price only ever rises with volatility, and nothing else need be true. */
+function impliedVol(price, spot, strike, rate, time) {
+  if (!(price > 0) || !(time > 0) || !(spot > 0)) return null;
+  /* Under the discounted intrinsic value, or over the strike, no volatility fits. */
+  if (price <= Math.max(strike * Math.exp(-rate * time) - spot, 0) + 1e-6) return null;
+  if (price >= strike) return null;
+  let low = 0.01;
+  let high = 4;
+  if (putPrice(spot, strike, rate, high, time) < price) return null;
+  for (let step = 0; step < 60; step++) {
+    const mid = (low + high) / 2;
+    if (putPrice(spot, strike, rate, mid, time) < price) low = mid;
+    else high = mid;
+  }
+  return (low + high) / 2;
+}
+
+/* Negative, as a put's delta is: what the option gains for each real the share loses, and
+   the closest thing on this screen to the chance of ending up exercised. */
+function putDelta(spot, strike, rate, vol, time) {
+  if (!(time > 0) || !(vol > 0)) return spot < strike ? -1 : 0;
+  return normalCdf(d1of(spot, strike, rate, vol, time)) - 1;
+}
+
+/*
+ * One share's put series, priced. The premium is read at the session close and so is the
+ * volatility behind it; the delta is then taken again at today's price and today's
+ * remaining days, which is the number that says whether a strike is still far enough.
+ */
+function optionBook(ticker) {
+  const chain = chains.data[ticker];
+  if (!chain || chain.error) return null;
+
+  const { session, close } = chain;
+  /* No rate answered is a rate of zero, not a rate of null halfway through a logarithm. */
+  const rate = chain.rate ?? 0;
+  const live = spots.data[ticker]?.price ?? quotes.data[ticker]?.price ?? close;
+  const now = today();
+
+  const series = (chain.puts ?? []).map((put) => {
+    /* Both sides quoted is a price that could be hit; a single trade hours ago is a price
+       that was, and on a parked series it can be days old. */
+    const quoted = put.bid > 0 && put.ask > 0;
+    const premium = quoted ? (put.bid + put.ask) / 2 : (put.last > 0 ? put.last : null);
+    const filed = workdays(session, put.expiry);
+    const vol = close && premium
+      ? impliedVol(premium, close, put.strike, rate, filed / YEAR) : null;
+    return { ...put, quoted, premium, vol, days: workdays(now, put.expiry) };
+  });
+
+  /* A series that formed no price still has a strike and a date, and how the market reads
+     the rest of that expiry is the best stand-in for the volatility it is missing. */
+  const byExpiry = {};
+  series.forEach((one) => { if (one.vol) (byExpiry[one.expiry] ??= []).push(one.vol); });
+  const across = series.map((one) => one.vol).filter(Boolean);
+
+  series.forEach((one) => {
+    one.assumed = !one.vol;
+    one.vol = one.vol
+      ?? (byExpiry[one.expiry]?.length ? median(byExpiry[one.expiry]) : null)
+      ?? (across.length ? median(across) : null);
+    one.delta = live && one.vol
+      ? putDelta(live, one.strike, rate, one.vol, one.days / YEAR) : null;
+    one.distance = live ? one.strike / live - 1 : null;
+    /* What the sale pays against the cash the strike ties up, and that rate over a year. */
+    one.return = one.premium ? one.premium / one.strike : null;
+    one.annual = one.return && one.days > 0 ? (1 + one.return) ** (YEAR / one.days) - 1 : null;
+    one.entry = one.premium ? one.strike - one.premium : null;
+  });
+
+  const expiries = [...new Set(series.map((one) => one.expiry))].sort();
+  return { ticker, session, close, live, rate, series, expiries };
+}
+
+const DELTA_BANDS = {
+  safe: (delta) => delta != null && Math.abs(delta) <= 0.15,
+  mid: (delta) => delta != null && Math.abs(delta) > 0.15 && Math.abs(delta) <= 0.3,
+  deep: (delta) => delta != null && Math.abs(delta) > 0.3,
+  all: () => true,
+};
+
+const OPTION_SORTERS = {
+  annual: (a, b) => (b.annual ?? -1) - (a.annual ?? -1),
+  delta: (a, b) => Math.abs(a.delta ?? 9) - Math.abs(b.delta ?? 9),
+  premium: (a, b) => (b.premium ?? -1) - (a.premium ?? -1),
+  strike: (a, b) => b.strike - a.strike,
+  expiry: (a, b) => a.expiry.localeCompare(b.expiry) || b.strike - a.strike,
+  liquidity: (a, b) => b.trades - a.trades || b.contracts - a.contracts,
+};
+
 /* -------------------------------------------------- formatting */
 
 const MONTH_NAMES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 const money = (v) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const plain = (v) => v.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const perShare = (v) => v.toLocaleString('pt-BR', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+const whole = (v) => v.toLocaleString('pt-BR', { maximumFractionDigits: 0 });
 const percent = (v) => `${v.toFixed(2).replace('.', ',')}%`;
 /* Shares of a whole — payout, leverage, a slice of the portfolio — read as round numbers. */
 const pct = (v) => `${Math.round(v * 100)}%`;
@@ -1340,6 +1576,318 @@ function sparkline(history) {
   return `<svg class="spark" width="${history.length * pitch}" height="16" aria-hidden="true">${bars}</svg>`;
 }
 
+/* -------------------------------------------------- charts */
+
+/*
+ * Every figure on the site is drawn here, on canvas, so a chart is one code path and one
+ * set of bugs rather than three. The box owns the width and the markup owns the height,
+ * and the backing store is that size times the device ratio — but the height attribute is
+ * the backing store, so reading it back on the next draw would feed the product in as the
+ * new intent and grow the canvas a little on every repaint. The intended height is read
+ * once and kept on the node instead of recovered from the field we overwrite.
+ */
+const CHART = {
+  grid: 'rgba(255, 255, 255, 0.05)',
+  axis: '#5d6a80',
+  rule: 'rgba(255, 255, 255, 0.3)',
+  accent: '#5b7cfa',
+  good: '#19d69b',
+  mid: '#f7b955',
+  bad: '#ff5f70',
+  flat: '#67748c',
+};
+const CHART_INK = {
+  accent: CHART.accent, good: CHART.good, mid: CHART.mid, bad: CHART.bad, flat: CHART.flat,
+};
+
+/* An axis label is read at a glance, so it rounds: cents below a hundred, nothing above. */
+const axisNumber = (v) => (Math.abs(v) >= 1000
+  ? `${(v / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mil`
+  : v.toLocaleString('pt-BR', { maximumFractionDigits: Math.abs(v) >= 100 ? 0 : 2 }));
+
+/*
+ * An axis is only readable when its ticks are numbers a person would have chosen: the ends
+ * are pushed out to the nearest round step, never pulled in, so no point falls off the grid.
+ */
+function niceSpan(min, max, steps = 4) {
+  if (!(max > min)) return { min, max };
+  const base = 10 ** Math.floor(Math.log10((max - min) / steps));
+  for (const scale of [base, base * 10, base * 100]) {
+    for (const mult of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8]) {
+      const step = mult * scale;
+      const low = Math.floor(min / step) * step;
+      if (low + step * steps >= max - 1e-9) return { min: low, max: low + step * steps };
+    }
+  }
+  return { min, max };
+}
+
+function chartSurface(canvas, pad) {
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.round(canvas.clientWidth);
+  const height = canvas.__h ?? (canvas.__h = Number(canvas.getAttribute('height')) || 200);
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  canvas.style.height = `${height}px`;
+
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.font = '11px Inter, system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  return {
+    ctx, width, height, left: pad.left, top: pad.top,
+    w: width - pad.left - pad.right, h: height - pad.top - pad.bottom,
+  };
+}
+
+function roundRect(ctx, x, y, w, h, radius) {
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/* Four lines and a number each: enough to read a level off, few enough to stay quiet. */
+function chartGrid(box, min, max) {
+  const { ctx } = box;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i += 1) {
+    const y = Math.round(box.top + (box.h / 4) * i) + 0.5;
+    ctx.strokeStyle = CHART.grid;
+    ctx.beginPath();
+    ctx.moveTo(box.left, y);
+    ctx.lineTo(box.left + box.w, y);
+    ctx.stroke();
+    ctx.fillStyle = CHART.axis;
+    ctx.textAlign = 'left';
+    ctx.fillText(axisNumber(max - ((max - min) / 4) * i), box.left + box.w + 8, y);
+  }
+}
+
+/* One hover for every chart: the chart says what sits under an x, this places the bubble. */
+function chartHover(canvas, tip, hit) {
+  if (!tip) return;
+  canvas.onmousemove = (event) => {
+    const rect = canvas.getBoundingClientRect();
+    const found = hit(event.clientX - rect.left);
+    if (!found) { tip.hidden = true; return; }
+    tip.hidden = false;
+    tip.innerHTML = found.html;
+    tip.style.left = `${Math.min(Math.max(found.x, 78), rect.width - 78)}px`;
+    tip.style.top = `${Math.max(found.y, 38)}px`;
+  };
+  canvas.onmouseleave = () => { tip.hidden = true; };
+}
+
+/*
+ * A chart is redrawn when the window changes width, and only then. Each one is kept under
+ * a key so a repaint replaces its job instead of stacking a second copy of it, and a job
+ * whose canvas has since been replaced or hidden finds nothing and returns.
+ */
+const chartJobs = new Map();
+function chartJob(key, draw) {
+  chartJobs.set(key, draw);
+  draw();
+}
+let chartResizing;
+window.addEventListener('resize', () => {
+  clearTimeout(chartResizing);
+  chartResizing = setTimeout(() => chartJobs.forEach((draw) => draw()), 160);
+});
+
+/* A bar each, the average behind them, and a label only where one still fits. */
+function drawBars(canvas, rows, { tip = null, mean = null, format = money } = {}) {
+  if (!canvas || !canvas.clientWidth || rows.length === 0) return;
+  const box = chartSurface(canvas, { top: 16, right: 64, bottom: 24, left: 8 });
+  const { ctx } = box;
+  const peak = Math.max(...rows.map((row) => row.value), mean ?? 0);
+  const { max } = niceSpan(0, peak > 0 ? peak : 1);
+  chartGrid(box, 0, max);
+
+  const pitch = box.w / rows.length;
+  const width = Math.max(3, Math.min(30, pitch - 7));
+  const yAt = (value) => box.top + box.h - (value / max) * box.h;
+  const xAt = (i) => box.left + pitch * i + (pitch - width) / 2;
+
+  rows.forEach((row, i) => {
+    if (!(row.value > 0)) return;
+    const y = yAt(row.value);
+    const height = Math.max(2, box.top + box.h - y);
+    const ink = CHART_INK[row.tone] ?? CHART.accent;
+    const paint = ctx.createLinearGradient(0, y, 0, box.top + box.h);
+    paint.addColorStop(0, ink);
+    paint.addColorStop(1, `${ink}2e`);
+    ctx.fillStyle = paint;
+    roundRect(ctx, xAt(i), y, width, height, 4);
+    ctx.fill();
+  });
+
+  if (mean > 0) {
+    const y = Math.round(yAt(mean)) + 0.5;
+    ctx.strokeStyle = CHART.rule;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(box.left, y);
+    ctx.lineTo(box.left + box.w, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  /* Counted back from the last bar, so the newest month is always the one that is named. */
+  const step = Math.max(1, Math.ceil((rows.length * 44) / box.w));
+  ctx.fillStyle = CHART.axis;
+  ctx.textAlign = 'center';
+  for (let i = rows.length - 1; i >= 0; i -= step) {
+    ctx.fillText(rows[i].label, xAt(i) + width / 2, box.height - 9);
+  }
+
+  chartHover(canvas, tip, (x) => {
+    const i = Math.floor((x - box.left) / pitch);
+    if (i < 0 || i >= rows.length) return null;
+    return {
+      x: box.left + pitch * i + pitch / 2,
+      y: yAt(rows[i].value),
+      html: `<b>${format(rows[i].value)}</b><span>${rows[i].note ?? rows[i].label}</span>`,
+    };
+  });
+}
+
+/*
+ * A curve over a numeric axis: the result against the share's price at expiry, the
+ * annualised return against the strike. Rules are the prices that mean something — the
+ * strike, the break-even, the share as it trades now — and they go down behind the line.
+ */
+function drawCurve(canvas, points, {
+  tip = null, rules = [], zero = false, dots = false, signFill = false,
+  formatX = plain, ink = CHART.accent,
+} = {}) {
+  if (!canvas || !canvas.clientWidth || points.length < 2) return;
+  const box = chartSurface(canvas, { top: 32, right: 64, bottom: 24, left: 8 });
+  const { ctx } = box;
+
+  const lowX = Math.min(...points.map((p) => p.x));
+  const highX = Math.max(...points.map((p) => p.x));
+  const values = points.map((p) => p.y).concat(zero ? [0] : []);
+  let min = Math.min(...values);
+  let max = Math.max(...values);
+  const span = max - min || Math.abs(max) * 0.04 || 1;
+  /* Breathing room above and below the data, but never across zero: an axis that runs to
+     −50% when nothing on it is negative spends a quarter of the plot saying nothing. */
+  const floor_ = min >= 0 ? 0 : -Infinity;
+  const ceiling = max <= 0 ? 0 : Infinity;
+  min = Math.max(min - span * 0.12, floor_);
+  max = Math.min(max + span * 0.12, ceiling);
+  ({ min, max } = niceSpan(min, max));
+
+  const xAt = (v) => box.left + (highX === lowX ? box.w / 2 : ((v - lowX) / (highX - lowX)) * box.w);
+  const yAt = (v) => box.top + box.h - ((v - min) / (max - min)) * box.h;
+  chartGrid(box, min, max);
+
+  /* Two label rows, taken in turn, so two rules close together do not print over each other. */
+  rules.forEach((rule, i) => {
+    if (rule.x < lowX || rule.x > highX) return;
+    const x = Math.round(xAt(rule.x)) + 0.5;
+    const tint = CHART_INK[rule.tone] ?? CHART.flat;
+    ctx.save();
+    ctx.globalAlpha = 0.6;
+    ctx.strokeStyle = tint;
+    ctx.setLineDash([3, 4]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, box.top);
+    ctx.lineTo(x, box.top + box.h);
+    ctx.stroke();
+    ctx.restore();
+    const leftward = x > box.left + box.w - 92;
+    ctx.fillStyle = tint;
+    ctx.textAlign = leftward ? 'right' : 'left';
+    ctx.fillText(rule.label, x + (leftward ? -5 : 5), 10 + (i % 2) * 13);
+  });
+
+  const trace = () => {
+    ctx.beginPath();
+    points.forEach((point, i) => {
+      const x = xAt(point.x);
+      const y = yAt(point.y);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+  };
+
+  const zeroY = Math.max(box.top, Math.min(box.top + box.h, yAt(0)));
+  if (signFill) {
+    /* Green is what the curve earns and red is what it costs, split on the zero line. */
+    ctx.save();
+    trace();
+    ctx.lineTo(xAt(highX), zeroY);
+    ctx.lineTo(xAt(lowX), zeroY);
+    ctx.closePath();
+    ctx.clip();
+    ctx.fillStyle = 'rgba(25, 214, 155, 0.2)';
+    ctx.fillRect(box.left, box.top, box.w, zeroY - box.top);
+    ctx.fillStyle = 'rgba(255, 95, 112, 0.2)';
+    ctx.fillRect(box.left, zeroY, box.w, box.top + box.h - zeroY);
+    ctx.restore();
+  } else {
+    ctx.save();
+    trace();
+    ctx.lineTo(xAt(highX), box.top + box.h);
+    ctx.lineTo(xAt(lowX), box.top + box.h);
+    ctx.closePath();
+    const paint = ctx.createLinearGradient(0, box.top, 0, box.top + box.h);
+    paint.addColorStop(0, 'rgba(91, 124, 250, 0.3)');
+    paint.addColorStop(1, 'rgba(91, 124, 250, 0)');
+    ctx.fillStyle = paint;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (zero && min < 0 && max > 0) {
+    const y = Math.round(yAt(0)) + 0.5;
+    ctx.strokeStyle = CHART.rule;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(box.left, y);
+    ctx.lineTo(box.left + box.w, y);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  trace();
+  ctx.stroke();
+
+  if (dots) {
+    points.forEach((point) => {
+      ctx.fillStyle = CHART_INK[point.tone] ?? ink;
+      ctx.beginPath();
+      ctx.arc(xAt(point.x), yAt(point.y), 3, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  ctx.fillStyle = CHART.axis;
+  ctx.textAlign = 'left';
+  ctx.fillText(formatX(lowX), box.left, box.height - 9);
+  ctx.textAlign = 'right';
+  ctx.fillText(formatX(highX), box.left + box.w, box.height - 9);
+
+  chartHover(canvas, tip, (x) => {
+    let near = null;
+    points.forEach((point) => {
+      const gap = Math.abs(xAt(point.x) - x);
+      if (!near || gap < near.gap) near = { gap, point };
+    });
+    if (!near || !near.point.html) return null;
+    return { x: xAt(near.point.x), y: yAt(near.point.y), html: near.point.html };
+  });
+}
+
 /* -------------------------------------------------- rendering */
 
 const $ = (selector) => document.querySelector(selector);
@@ -1366,12 +1914,10 @@ const SORTERS = {
 };
 
 function renderSummary(assets, months, current) {
-  const previous = shiftMonth(current, -1);
   const sum = (month) => assets.reduce((t, a) => t + (a.history.find((m) => m.month === month)?.value ?? 0), 0);
 
   const total = assets.reduce((t, a) => t + a.total, 0);
   const inMonth = sum(current);
-  const inPrevious = sum(previous);
   const average = total / months.length;
   const position = assets.reduce((t, a) => t + (a.position ?? 0), 0);
   const start = assets.reduce((t, a) => {
@@ -1388,9 +1934,10 @@ function renderSummary(assets, months, current) {
       `${months.length} ${months.length > 1 ? 'meses' : 'mês'} · ${assets.filter((a) => !a.sold).length} ativos${
         closed ? ` · ${closed} vendido${closed > 1 ? 's' : ''}` : ''}`],
     ['Média mensal', money(average), `mediana ${money(median(months.map(sum)))}`],
-    [monthLabel(current), money(inMonth), `${signed(inPrevious ? (inMonth / inPrevious - 1) * 100 : null)} vs. ${monthLabel(previous)}`],
+    /* The month's figure and the yield it produced are one fact, not two: the card reads
+       as a rate over a sum, which is what a yield is. */
     ['Yield do mês', position ? percent((inMonth / position) * 100) : dash,
-      position ? `posição ${money(position)}` : 'sem cotação'],
+      `${money(inMonth)} em ${monthLabel(current)}`],
   ];
 
   if (invested) {
@@ -2034,7 +2581,93 @@ function orderSheet(book) {
     </div>`;
 }
 
+/* -------- the shape of the period, before the table says it line by line */
+
+/*
+ * The months as they were actually paid: one bar each, the period's average behind them,
+ * and the month still running in its own colour, because it is the only one that can
+ * still change. The bars follow the filter above them, so they answer for what is on
+ * screen and not for a portfolio the screen is not showing.
+ */
+function paintIncomeChart(assets, months) {
+  if (!$('#incomeChart')) return;
+  const rows = months.map((month, i) => {
+    const entries = assets.map((a) => a.history.find((h) => h.month === month)).filter(Boolean);
+    const paying = entries.filter((h) => h.paid).length;
+    const skipped = entries.filter((h) => h.skipped).length;
+    return {
+      label: monthLabel(month),
+      value: entries.reduce((total, h) => total + h.value, 0),
+      tone: i === months.length - 1 ? 'good' : 'accent',
+      note: `${monthLabel(month)} · ${paying} de ${entries.length} pagaram${
+        skipped ? ` · ${skipped} sem pagamento` : ''}`,
+    };
+  });
+  const mean = rows.reduce((total, row) => total + row.value, 0) / (rows.length || 1);
+  chartJob('income', () => drawBars($('#incomeChart'), rows, { tip: $('#incomeTip'), mean }));
+  paintIncomeMix(assets);
+}
+
+/* Who is actually paying: six names and whatever is left over, as a share of the period. */
+function paintIncomeMix(assets) {
+  const box = $('#incomeMix');
+  if (!box) return;
+  const total = assets.reduce((sum, a) => sum + a.total, 0);
+  if (!total) {
+    box.innerHTML = '<p class="pane__note">Nenhum provento no filtro atual.</p>';
+    return;
+  }
+  const top = assets.slice().sort((a, b) => b.total - a.total).slice(0, 6);
+  const rest = total - top.reduce((sum, a) => sum + a.total, 0);
+  const rows = top.map((a) => [a.ticker, a.total]);
+  if (rest > 0.005) rows.push(['outros', rest]);
+
+  box.innerHTML = `
+    <div class="parts">${rows.map(([name, value]) => `
+      <div class="part" title="${money(value)}">
+        <span>${name}</span>
+        <i class="part__track"><i class="part__fill part__fill--accent" style="width:${
+  Math.round((value / total) * 100)}%"></i></i>
+        <b class="part__weight">${pct(value / total)}</b>
+      </div>`).join('')}</div>
+    <p class="pane__note">${money(total)} no período, de ${assets.length} ${
+  assets.length === 1 ? 'ativo' : 'ativos'}. O maior pagador responde por ${
+  pct(top[0].total / total)} de tudo.</p>`;
+}
+
+/*
+ * Three lights for the three things the screen depends on: whether there is data behind
+ * the numbers, whether the watcher on the server is awake, and whether a MetaTrader 5
+ * terminal is feeding series prices. They are the same on every page because the watcher
+ * and the terminal are the server's, not this screen's.
+ */
+function paintDots() {
+  const light = (id, state, note) => {
+    const dot = $(`#${id}`);
+    if (!dot) return;
+    dot.className = `dot ${state}`;
+    const label = $(`#${id}Note`);
+    if (label) label.textContent = note;
+  };
+
+  const fresh = Math.max(quotes.at ?? 0, funds.at ?? 0, stocks.at ?? 0, coins.at ?? 0, chains.at ?? 0);
+  light('dotData',
+    fresh ? (Date.now() - fresh < 6 * 3600e3 ? 'on' : 'idle') : 'off',
+    fresh ? new Date(fresh).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : 'vazio');
+
+  if (!alertState) light('dotWatch', 'off', 'sem servidor');
+  else if (!alertState.on) light('dotWatch', 'idle', 'desligado');
+  else light('dotWatch', 'on', `${alertState.watching} em vigia`);
+
+  const feed = alertState?.feed ?? seriesQuotes.feed;
+  light('dotFeed', feed === 'mt5' ? 'on' : 'idle', feed === 'mt5' ? 'cotando' : 'sem terminal');
+}
+
 function render() {
+  paintDots();
+  /* The options screen carries no document at all: it reads what B3 published. */
+  if (PAGE === 'options') { renderOptions(); return; }
+
   /* Each screen has its own documents: statements here, executed orders there. */
   const loaded = PAGE === 'crypto' ? orders.length > 0 : entries.length > 0;
   $('#blank').hidden = loaded;
@@ -2062,10 +2695,1370 @@ function render() {
     .sort((a, b) => (a.sold ? 1 : 0) - (b.sold ? 1 : 0) || SORTERS[ui.sort](a, b));
 
   renderSummary(visible, months, current);
+  /* The figure answers for the same filter as the table, and steps aside in the essay. */
+  $('#reportChart').hidden = explained;
+  if (!explained) paintIncomeChart(visible, months);
   $('#foot').innerHTML = '';
   if (explained) renderAnalysis(visible.filter((a) => !a.sold));
   else if (ui.view === 'month') renderMonths(visible, months);
   else renderAssets(visible);
+}
+
+/* -------------------------------------------------- the option screen */
+
+const BAND_NOTES = {
+  safe: 'delta até 0,15',
+  mid: 'delta entre 0,15 e 0,30',
+  deep: 'delta acima de 0,30',
+  all: 'qualquer delta',
+};
+
+/* A delta reads as a number and as a distance at once: 0,12 is far, 0,45 is nearly a
+   share. The bar says which without the eye having to compare decimals. */
+function deltaCell(delta) {
+  if (delta == null) return dash;
+  const size = Math.abs(delta);
+  const tone = size <= 0.15 ? 'good' : size <= 0.3 ? 'mid' : 'bad';
+  return `<span class="gauge" title="cada R$ 1 de queda da ação move a put em R$ ${
+    ratio(size)}">
+    <b>${ratio(size)}</b>
+    <i class="gauge__track"><i class="part__fill part__fill--${tone}" style="width:${
+  Math.round(Math.min(size, 1) * 100)}%"></i></i>
+  </span>`;
+}
+
+const expiryLabel = (expiry) => dayLabel(expiry).slice(0, 5);
+
+/*
+ * The dates an option has to live through, and what each one does to it.
+ *
+ * Results day is a jump without a direction: the balance sheet is as likely to be read
+ * well as badly, and the share gaps either way on the session after it. Ex-dividend day
+ * is the opposite — the share opens lower by about the dividend, every time, and the
+ * model that priced these series does not discount dividends at all, so that drop is
+ * missing from every delta on the board. Neither is advice: a series that expires before
+ * a date avoids it, one that expires after carries it, and which of those is wanted
+ * depends on the operation.
+ */
+const EVENT_KINDS = {
+  earnings: {
+    term: 'Balanço',
+    say: (ticker, event) => `${ticker} abre balanço em ${dayLabel(event.day)}, ${
+      event.days} du antes do vencimento${event.estimated ? ' — data ainda estimada' : ''}. A ação costuma saltar no pregão seguinte, para cima ou para baixo, e esse salto não está no delta.`,
+  },
+  exDividend: {
+    term: 'Data-ex',
+    say: (ticker, event) => `${ticker} fica ex-provento em ${dayLabel(event.day)}, ${
+      event.days} du antes do vencimento. Nesse dia a ação abre descontada do provento, o que empurra a put para dentro do dinheiro, e o modelo daqui não desconta dividendo.`,
+  },
+};
+
+function eventsBefore(ticker, expiry) {
+  const filed = stocks.data[ticker]?.report;
+  if (!filed || !expiry) return [];
+  const from = today();
+  const found = [
+    ['earnings', (filed.dates ?? []).find((date) => date >= from), !!filed.estimated],
+    ['exDividend', filed.exDividend, false],
+  ];
+  return found
+    .filter(([, day]) => day && day >= from && day <= expiry)
+    .map(([kind, day, estimated]) => ({ kind, day, estimated, days: workdays(from, day) }))
+    .sort((a, b) => a.day.localeCompare(b.day));
+}
+
+/*
+ * How dear the premium is by this share's own standards. A put at 40% volatility says
+ * nothing on its own: it is cheap on a share that spent the year at 60% and expensive on
+ * one that spent it at 20%. The rank places today between the year's lowest and highest
+ * reading; the percentile says how many of those sessions priced under it, which is the
+ * fairer number whenever a single panic day stretched the top of the range.
+ */
+const IV_BANDS = [
+  [0.3, 'good', 'barata'],
+  [0.7, 'mid', 'na média'],
+  [Infinity, 'bad', 'cara'],
+];
+
+function volRead(ticker) {
+  const read = ivRank.data[ticker];
+  if (!read || read.rank == null) return null;
+  const [, tone, word] = IV_BANDS.find(([edge]) => read.rank < edge);
+  /* High is dear, and dear is what a seller wants: the tone is read from the sell side,
+     which is the side this screen is built around. */
+  return { ...read, word, tone: tone === 'good' ? 'bad' : tone === 'bad' ? 'good' : 'mid' };
+}
+
+/*
+ * Whether the series can be got out of, which the number of trades only half answers.
+ * A put that traded once and shows no offers cannot be closed at any price on screen;
+ * one that traded nothing but is quoted on both sides can. So the cell carries the
+ * session's trades, and under them the cost of crossing the book right now — the gap
+ * between the best bid and the best ask, as a share of the price between them.
+ */
+function liquidityCell(one) {
+  const spread = one.bid > 0 && one.ask > 0 ? (one.ask - one.bid) / ((one.ask + one.bid) / 2) : null;
+  /* Which side is missing decides what can be done, not just how well: a book quoted only
+     on the bid can be sold into and not bought back, and only on the ask the reverse. */
+  const note = spread != null ? `spread ${pct(spread)}`
+    : one.bid > 0 ? `só compra ${plain(one.bid)}`
+      : one.ask > 0 ? `só venda ${plain(one.ask)}`
+        : 'sem ofertas';
+  return `${one.trades || dash} <span class="void" title="${
+    one.contracts ? `${whole(one.contracts)} contratos no pregão` : 'nenhum contrato no pregão'
+  }">${note}</span>`;
+}
+
+/* Where the premium came from, because it decides whether the return is executable. */
+function premiumCell(one) {
+  if (one.premium == null) return dash;
+  return `<span title="${one.quoted
+    ? `meio entre compra ${plain(one.bid)} e venda ${plain(one.ask)} no fechamento`
+    : 'último negócio, sem as duas pontas no livro'}">${plain(one.premium)}${
+    one.quoted ? '' : ' <i class="est">últ.</i>'}</span>`;
+}
+
+/*
+ * What the chain says about one expiry, read the same way wherever it is shown: the board
+ * heads its own table with it, and the calculator carries it above the deal being priced,
+ * so a strike is simulated against the same five numbers it was picked on.
+ */
+function paintOptionSummary(book, expiry) {
+  const onBoard = book.series.filter((one) => one.expiry === expiry);
+  const visible = onBoard
+    .filter((one) => DELTA_BANDS[ui.band](one.delta))
+    .filter((one) => !ui.liquid || one.trades > 0)
+    .sort(OPTION_SORTERS[ui.optSort]);
+
+  const term = onBoard[0]?.days ?? 0;
+  const [soonest] = eventsBefore(book.ticker, expiry);
+  const vol = volRead(book.ticker);
+  const best = visible.reduce((top, one) => ((one.annual ?? -1) > (top?.annual ?? -1) ? one : top), null);
+  $('#optionSummary').innerHTML = [
+    ['Ação agora', book.live ? money(book.live) : dash,
+      book.close ? `fechou a ${money(book.close)} em ${dayLabel(book.session)}` : 'sem cotação'],
+    ['Vencimento', expiryLabel(expiry), `${term} dias úteis · ${onBoard.length} séries`],
+    ['Na faixa', String(visible.length),
+      `${BAND_NOTES[ui.band]}${ui.liquid ? ' · só com negócio' : ''}`],
+    ['Melhor anualizado', best?.annual != null ? percent(best.annual * 100) : dash,
+      best ? `${best.ticker} · strike ${plain(best.strike)} · Δ ${
+        best.delta == null ? '—' : ratio(Math.abs(best.delta))}` : 'nada na faixa'],
+    ...(vol ? [['IV Rank', pct(vol.rank),
+      `vol ${percent(vol.iv * 100)} · ${percent(vol.low * 100)} a ${percent(vol.high * 100)} em ${
+        vol.days} pregões`]] : []),
+    ['Juro do modelo', percent(book.rate * 100), 'CDI de hoje, Banco Central'],
+    /* Only while there is one to miss: an empty card would claim the calendar is clear. */
+    ...(soonest ? [[EVENT_KINDS[soonest.kind].term, dayLabel(soonest.day),
+      `${soonest.days} du antes do vencimento${soonest.estimated ? ' · data estimada' : ''}`]] : []),
+  ]
+    .map(([term_, value, note]) => `<div><dt>${term_}</dt><dd>${value}<span>${note}</span></dd></div>`)
+    .join('');
+
+  return { onBoard, visible };
+}
+
+const optionRow = (one) => `
+  <tr>
+    <td class="ticker">${one.ticker}${
+  one.assumed ? ' <i class="est" title="série sem preço próprio: volatilidade herdada do vencimento">vol. estimada</i>' : ''}</td>
+    <td class="n">${plain(one.strike)}</td>
+    <td>${deltaCell(one.delta)}</td>
+    <td>${dayLabel(one.expiry)} <span class="void">${one.days} du</span></td>
+    <td class="n">${plainSigned(one.distance == null ? null : one.distance * 100)}</td>
+    <td class="n">${premiumCell(one)}</td>
+    <td class="n">${one.return == null ? dash : percent(one.return * 100)}</td>
+    <td class="n">${one.annual == null ? dash : percent(one.annual * 100)}</td>
+    <td class="n">${one.entry == null ? dash : plain(one.entry)}</td>
+    <td class="n">${one.vol == null ? dash : percent(one.vol * 100)}</td>
+    <td class="n">${liquidityCell(one)}</td>
+  </tr>`;
+
+/*
+ * The expiry the screen opens on. Weeklies list a handful of strikes and the monthly
+ * lists dozens, so the fullest board a few days out is the one worth landing on.
+ */
+function defaultExpiry(book) {
+  const counted = {};
+  book.series.forEach((one) => {
+    if (one.days >= 2) counted[one.expiry] = (counted[one.expiry] ?? 0) + 1;
+  });
+  const best = Object.entries(counted).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
+  return best ? best[0] : book.expiries[0] ?? '';
+}
+
+/*
+ * The band as a shape instead of as sixty rows: what each strike pays over a year, in the
+ * order the strikes run, with the share's price of now marked on the same axis. The dot
+ * carries the delta, so the two numbers that decide a strike are read in one figure and
+ * the table below is left to answer for the details.
+ */
+function paintBoardChart(book, visible) {
+  const box = $('#optChart');
+  if (!box) return;
+  const points = visible
+    .filter((one) => one.annual != null && one.strike > 0)
+    .slice()
+    .sort((a, b) => a.strike - b.strike)
+    .map((one) => ({
+      x: one.strike,
+      y: one.annual * 100,
+      tone: one.delta == null ? 'flat'
+        : Math.abs(one.delta) <= 0.15 ? 'good'
+          : Math.abs(one.delta) <= 0.3 ? 'mid' : 'bad',
+      html: `<b>${one.ticker} · ${percent(one.annual * 100)} ao ano</b>
+        <span>strike ${plain(one.strike)} · prêmio ${plain(one.premium)}${
+  one.delta == null ? '' : ` · Δ ${ratio(Math.abs(one.delta))}`} · entrada ${
+  one.entry == null ? '—' : plain(one.entry)} · ${one.trades || 0} negócios</span>`,
+    }));
+
+  /* Two strikes are a segment, not a curve; below that the table says it better. */
+  box.hidden = points.length < 3;
+  if (box.hidden) return;
+
+  /* The rule is dropped outside the strike range, so the legend follows it or lies. */
+  const lowest = points[0].x;
+  const highest = points[points.length - 1].x;
+  const marked = book.live > 0 && book.live >= lowest && book.live <= highest;
+  const rules = marked ? [{ x: book.live, label: `ação ${plain(book.live)}`, tone: 'flat' }] : [];
+  $('#strikeLiveKey').hidden = !marked;
+  chartJob('board', () => drawCurve($('#strikeChart'), points, {
+    tip: $('#strikeTip'), dots: true, rules, formatX: plain,
+  }));
+  paintBoardRead(book, visible);
+}
+
+/* The same board, said in sentences: what it pays, what it costs and what it can fill. */
+function paintBoardRead(book, visible) {
+  const out = $('#boardRead');
+  if (!out) return;
+  const best = visible.reduce((top, one) => ((one.annual ?? -1) > (top?.annual ?? -1) ? one : top), null);
+  const traded = visible.filter((one) => one.trades > 0).length;
+  const quoted = visible.filter((one) => one.quoted).length;
+  const flags = [];
+
+  if (best?.annual != null) {
+    const over = best.annual - book.rate;
+    flags.push([over > 0 ? 'good' : 'bad',
+      `Melhor da faixa paga ${percent(best.annual * 100)} ao ano, ${
+        over > 0 ? `${percent(over * 100)} acima` : `${percent(-over * 100)} abaixo`} do CDI.`,
+      best.ticker]);
+  }
+  if (best?.entry != null && book.live) {
+    flags.push([best.entry <= book.live ? 'good' : 'mid',
+      `Sendo exercido, a ação entra a ${plain(best.entry)} — ${
+        plainSigned((best.entry / book.live - 1) * 100)} contra os ${plain(book.live)} de hoje.`,
+      `strike ${plain(best.strike)}`]);
+  }
+  flags.push([traded === visible.length ? 'good' : traded ? 'mid' : 'bad',
+    `${traded} de ${visible.length} séries negociaram no pregão. O que não negociou tem preço de outro dia.`,
+    `${quoted} com as duas pontas`]);
+  if (best?.delta != null) {
+    const size = Math.abs(best.delta);
+    flags.push([size <= 0.15 ? 'good' : size <= 0.3 ? 'mid' : 'bad',
+      `O delta da melhor série é ${ratio(size)}: pelo modelo, ${pct(size)} de chance de ser exercida.`,
+      `${best.days} du`]);
+  }
+  const vol = volRead(book.ticker);
+  if (vol) {
+    flags.push([vol.tone,
+      `A volatilidade de ${percent(vol.iv * 100)} está no IV Rank ${pct(vol.rank)} do próprio ano de ${
+        book.ticker}: a opção está ${vol.word} contra a mediana de ${percent(vol.median * 100)}. ${pct(vol.percentile)} dos pregões do ano fecharam abaixo disso. Prêmio alto favorece quem vende e pesa contra quem compra, e uma volatilidade esticada costuma voltar para a mediana.`,
+      `${vol.days} pregões`]);
+  }
+  eventsBefore(book.ticker, ui.expiry).forEach((event) => {
+    flags.push(['bad', EVENT_KINDS[event.kind].say(book.ticker, event), `${event.days} du`]);
+  });
+
+  out.innerHTML = `<ul class="flags">${flags
+    .map(([tone, text, note]) => `<li class="flag flag--${tone}"><span>${text}</span><b>${note}</b></li>`)
+    .join('')}</ul>`;
+}
+
+function renderOptions() {
+  if (!watch.includes(ui.under)) ui.under = watch[0] ?? '';
+
+  const view = ui.optView;
+  const guided = view === 'guide';
+  [...$('#optViews').children]
+    .forEach((button) => button.classList.toggle('is-on', button.dataset.optview === view));
+  $('#optSheet').hidden = view !== 'board';
+  $('#optCalc').hidden = view !== 'calc';
+  $('#optBook').hidden = view !== 'book';
+  $('#optGuide').hidden = !guided;
+  /* The board and the guide read one expiry at a time; the desk reads the whole chain. */
+  $('#optFilters').hidden = view === 'calc' || view === 'book';
+  /* Turned on again by the board itself, and only once it knows it has a curve to draw. */
+  $('#optChart').hidden = true;
+
+  $('#unders').innerHTML = watch
+    .map((ticker) => `<button type="button" data-under="${ticker}"${
+      ticker === ui.under ? ' class="is-on"' : ''}>${ticker}${
+      watch.length > 1 ? `<i class="shed" data-shed="${ticker}" title="Deixar de seguir ${ticker}">×</i>` : ''
+    }</button>`)
+    .join('');
+  [...$('#bands').children]
+    .forEach((button) => button.classList.toggle('is-on', button.dataset.band === ui.band));
+  $('#liquid').checked = ui.liquid;
+  $('#optSort').value = ui.optSort;
+
+  if (view === 'book') { renderOptionBook(); return; }
+
+  const book = ui.under ? bookOf(ui.under) : null;
+  if (view === 'calc') { renderCalc(book); return; }
+
+  if (!book || !book.series.length) {
+    $('#period').textContent = '';
+    $('#optionSummary').innerHTML = '';
+    $('#expiry').innerHTML = '';
+    $('#optSheet').innerHTML = `
+      <div class="blank">
+        <h1>${ui.under ? `Sem séries para ${ui.under}` : 'Nenhum ativo seguido'}</h1>
+        <p>${ui.under
+    ? 'A B3 só publica o que negociou no pregão, e nenhuma put deste ativo negociou. Clique em Atualizar, ou siga outro ativo.'
+    : 'Adicione um ticker no campo acima para ver as puts listadas para ele.'}</p>
+      </div>`;
+    if (guided) renderOptionGuide(null, [], []);
+    return;
+  }
+
+  if (!book.expiries.includes(ui.expiry)) ui.expiry = defaultExpiry(book);
+  $('#expiry').innerHTML = book.expiries
+    .map((expiry) => {
+      const days = book.series.find((one) => one.expiry === expiry).days;
+      return `<option value="${expiry}"${expiry === ui.expiry ? ' selected' : ''}>${
+        dayLabel(expiry)} · ${days} du</option>`;
+    })
+    .join('');
+
+  $('#period').textContent = `${book.ticker} · pregão de ${dayLabel(book.session)}`;
+  const { onBoard, visible } = paintOptionSummary(book, ui.expiry);
+
+  if (guided) { renderOptionGuide(book, onBoard, visible); return; }
+
+  paintBoardChart(book, visible);
+
+  $('#optSheet').innerHTML = visible.length ? `
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Série</th>
+          <th scope="col" class="n">Strike</th>
+          <th scope="col">Delta</th>
+          <th scope="col">Vencimento</th>
+          <th scope="col" class="n" title="strike contra o preço de agora">Dist.</th>
+          <th scope="col" class="n">Prêmio</th>
+          <th scope="col" class="n" title="prêmio sobre o strike">Retorno</th>
+          <th scope="col" class="n" title="o mesmo retorno esticado para 252 dias úteis">Anual</th>
+          <th scope="col" class="n" title="strike menos prêmio: o preço da ação se for exercida">Entrada</th>
+          <th scope="col" class="n" title="volatilidade implícita no prêmio do fechamento">Vol.</th>
+          <th scope="col" class="n" title="negócios fechados no pregão, e o custo de atravessar o book agora">Neg.</th>
+        </tr>
+      </thead>
+      <tbody>${visible.map(optionRow).join('')}</tbody>
+    </table>` : `
+    <div class="blank">
+      <h1>Nada nesta faixa</h1>
+      <p>Nenhuma série de ${book.ticker} em ${dayLabel(ui.expiry)} com ${
+  BAND_NOTES[ui.band]}${ui.liquid ? ' e negócio no pregão' : ''}. Abra a faixa ou troque o vencimento.</p>
+    </div>`;
+}
+
+/*
+ * The guide is written out of the same constants the board is filtered with, so the
+ * explanation and the screen cannot drift apart: change a band and the text changes.
+ */
+const GUIDE_COLUMNS = [
+  ['Série', 'O código da put na B3: raiz do ativo, uma letra para o mês de vencimento e um número. É por ele que a ordem vai à corretora.',
+    'Letras de put vão de M (janeiro) a X (dezembro). Duas séries do mesmo ativo com letras diferentes vencem em meses diferentes, por mais parecido que seja o número.'],
+  ['Strike', 'O preço pelo qual você se compromete a comprar a ação se for exercido.',
+    'É o capital que a venda imobiliza: cada opção vale uma ação e o lote padrão é 100, então uma série de strike R$ 13 prende R$ 1.300 por lote vendido.'],
+  ['Delta', 'Quanto o prêmio da put se move para cada R$ 1 que a ação cai. Sai de Black-Scholes, com a volatilidade tirada do prêmio do fechamento e o delta recalculado no preço de agora.',
+    'Em módulo é a aproximação usual da chance de terminar exercida: 0,15 é cerca de 15%. A barra ao lado diz o mesmo sem obrigar a comparar decimais.'],
+  ['Vencimento', 'A data em que a série expira e quantos dias úteis faltam até lá, contados como a B3 conta: sem fim de semana e sem feriado.',
+    'As mensais vencem na terceira sexta-feira, e caem para a quinta quando a sexta é feriado; as semanais vencem nas outras sextas e listam bem menos strikes.'],
+  ['Dist.', 'O strike contra o preço de agora, em porcentagem.',
+    'Negativo é strike abaixo do preço — o normal para quem vende put e não quer ser exercido. Quanto mais negativo, mais a ação precisa cair para o exercício chegar.'],
+  ['Prêmio', 'O que entra no seu bolso por ação vendida. É o meio entre a melhor compra e a melhor venda quando as duas pontas existem no livro.',
+    'Quando não existem, é o último negócio, e a célula vem marcada <i class="est">últ.</i> — esse preço pode ser de outro dia e não é executável.'],
+  ['Retorno', 'Prêmio dividido pelo strike: o que a venda paga contra o capital que o strike imobiliza.',
+    'Não é prêmio sobre o preço da ação. Quem vende put coberta em caixa precisa do strike disponível, não do preço de tela.'],
+  ['Anual', 'O mesmo retorno esticado para 252 dias úteis, com juro composto.',
+    'Serve para comparar séries de prazos diferentes na mesma régua. Não é o que se ganha no ano: supõe repetir a operação o ano inteiro nas mesmas condições.'],
+  ['Entrada', 'Strike menos prêmio: o preço efetivo da ação se a put for exercida.',
+    'É o número que decide se ser exercido é problema ou é o objetivo. Se a entrada não for um preço que você pagaria pela ação, a série está errada.'],
+  ['Vol.', 'A volatilidade anual implícita no prêmio: a que faz o modelo concordar com o preço que a série negociou.',
+    'Alta significa prêmio gordo e risco caro ao mesmo tempo. Série sem preço próprio herda a mediana do seu vencimento e aparece marcada como estimada.'],
+  ['Neg.', 'Quantos negócios aquela série fechou no pregão, e embaixo o spread: a distância entre a melhor oferta de compra e a de venda, em porcentagem do meio entre as duas.',
+    'São as duas metades da liquidez, e elas não dizem a mesma coisa: negócio é o que já aconteceu, spread é o que dá para fazer agora. Atravessar um spread de 20% torra um quinto do prêmio só na ida. <b>só compra</b> é livro com oferta apenas do lado comprador — dá para vender nele, não dá para recomprar; <b>só venda</b> é o contrário; <b>sem ofertas</b> é livro vazio e o prêmio da linha é um negócio antigo, não um preço. O total de contratos do dia está no título da célula, e o filtro <b>Só com negócio</b> tira as paradas do quadro.'],
+];
+
+const GUIDE_STEPS = [
+  ['A faixa de delta, primeiro', 'Que papel a operação tem?',
+    'A faixa decide a operação antes do prêmio. <b>Até 0,15</b> é vender para embolsar o prêmio e não ser exercido. <b>0,15 a 0,30</b> aceita exercício de vez em quando. <b>Acima de 0,30</b> é, na prática, montar posição na ação com desconto — e a tela abre na primeira faixa por isso.'],
+  ['O vencimento', 'Por quanto tempo o capital fica preso?',
+    'Prazo curto paga pouco em reais e muito no anualizado, e erra menos longe porque há menos tempo para a ação andar. Prazo longo prende capital e exposição por semanas. O seletor mostra os dias úteis de cada data, e a tela abre no quadro mais cheio — o mensal, não a semanal de cinco strikes.'],
+  ['A liquidez', 'Dá para executar esse preço?',
+    'Exija negócio no pregão e, de preferência, prêmio sem a marca <i class="est">últ.</i>: as duas pontas no livro significam um preço que poderia ter sido batido. Retorno bonito em série parada costuma ser um negócio velho e solitário.'],
+  ['O anualizado dentro da faixa', 'Qual paga melhor pelo mesmo risco?',
+    'Com a faixa e o vencimento fixos, o anualizado é a única comparação justa entre strikes. Comparar prêmio absoluto premia sempre o strike mais alto, que é também o mais perto de ser exercido.'],
+  ['A entrada', 'E se for exercido?',
+    'Venda put só em strike cuja entrada você aceitaria pagar pela ação — porque, sendo exercido, é exatamente isso que acontece. Essa é a diferença entre uma venda de put e uma aposta.'],
+  ['O caixa', 'O dinheiro está lá?',
+    'Strike vezes 100 vezes o número de lotes é o que precisa estar disponível para a venda ser coberta em caixa. Vendida a descoberto, a corretora exige margem e a perda não tem o limite do capital reservado.'],
+];
+
+/*
+ * O caminho inteiro numa tabela só. Cada passo diz em que tela acontece, porque a
+ * sequência é a mesma toda vez e não deveria precisar ser remontada de memória.
+ */
+const GUIDE_FLOW = [
+  ['1. Escolher a série', 'No <b>Quadro</b>, na ordem dos seis passos acima: faixa de delta, vencimento, liquidez, anualizado, entrada e caixa.',
+    'Daqui sai uma coisa só, o código da série. É ele que a corretora entende e é por ele que as outras telas encontram a operação.'],
+  ['2. Simular', 'Na <b>Calculadora</b>, com o código, a quantidade e a corretagem em <b>Custos</b>. Ela devolve prêmio bruto e líquido, capital imobilizado, preço de zero a zero, retorno, anualizado e o resultado faixa a faixa de preço.',
+    'Se o anualizado não compensa prender o strike pelo prazo inteiro, o lugar de descobrir isso é aqui, antes da ordem existir.'],
+  ['3. Mandar a ordem', 'Na corretora: venda de PUT, o código da série, quantidade em múltiplos de 100 e ordem <b>limitada</b> no prêmio que a Calculadora usou.',
+    'A mercado numa série parada é o jeito mais rápido de receber bem menos do que foi simulado. Coberta em caixa, o strike vezes a quantidade fica bloqueado até o fim; a descoberto, a corretora exige margem e a perda não tem o limite do capital reservado.'],
+  ['4. Registrar', 'Em <b>Posições</b>, no formulário do topo: série, quantidade, o prêmio efetivamente recebido e os custos efetivamente cobrados.',
+    'O registro guarda também o preço da ação naquele instante. É contra ele que a variação desde a entrada é medida depois, e é o que permite a conta de exercício fazer sentido.'],
+  ['5. Acompanhar', 'O cartão passa a mostrar a ação de agora, a série reprecificada nesse preço, o resultado aberto, quanto do prêmio já foi capturado, o delta de hoje, quanto do prazo já andou e a regra de saída que está valendo.',
+    'Com a chave do WhatsApp ligada, o servidor avisa sozinho, uma vez por operação, quando o capturado chega ao gatilho. O aviso é um chamado para olhar, não uma ordem para encerrar.'],
+  ['6. A decisão nos 50%', 'Metade do prêmio capturada significa que a outra metade é tudo o que ainda há para ganhar — com o mesmo risco de exercício do primeiro dia, e normalmente com mais da metade do prazo pela frente.',
+    'Recomprar ali custa a metade que sobrou, e libera o strike para uma série nova de prazo cheio. A pergunta é sempre a mesma: o que ainda falta ganhar paga o que ainda falta arriscar? Se a resposta for não, encerre; se o capital não tiver para onde ir, deixar correr não é erro.'],
+  ['7. Ou ficar até o fim', 'Acima do strike no vencimento, a put vira pó: nada a fazer, nada a pagar, o prêmio inteiro fica e o capital desbloqueia sozinho no dia seguinte.',
+    'Foi por isso que o cartão passou por <b>Deixar vencer</b> — faltando até 3 dias úteis com delta até 0,05, recomprar só gastaria corretagem para encerrar o que morre de graça. A operação continua aparecendo até ser encerrada na tela.'],
+  ['8. Se a ação andar contra', 'A ação caindo em direção ao strike, o delta sobe e o cartão muda de etiqueta sozinho: <b>Atenção</b> quando a ação fura o preço de entrada, <b>Rolar</b> perto do vencimento ainda com risco, <b>Encerrar ou rolar</b> quando o delta passa de 0,45.',
+    'Rolar é recomprar a série atual e vender outra, mais longa ou de strike menor, de preferência sem custo líquido. Aceitar o exercício é a outra saída legítima — e a melhor delas se a <b>Entrada</b> sempre foi um preço que valia pagar pela ação.'],
+  ['9. Encerrar na tela', 'Recomprada a série, ou vencida, digite o prêmio de saída no cartão. A operação sai das abertas e vai para a tabela do que já foi realizado, com o resultado fechado.',
+    'É o que tira a posição da lista que o vigia acompanha e apaga o registro do aviso já enviado. Enquanto não for encerrada na tela, ela continua sendo acompanhada e reprecificada.'],
+  ['10. O imposto, depois', 'O resultado de opções é apurado por mês, não por operação: somam-se ganhos e perdas do mês inteiro, e o que sobrar positivo paga 15% (20% em day trade) por DARF até o último dia útil do mês seguinte.',
+    'Perdas de meses anteriores compensam ganhos futuros da mesma modalidade. Por isso <b>Custos</b> na Calculadora é corretagem e taxas, nunca imposto: imposto não é despesa de uma operação isolada.'],
+];
+
+/*
+ * O que acontece fora da tela: o que a corretora exige, onde a opção fica, como o
+ * exercício funciona e o que sobra para você fazer. São fatos da B3, não do modelo.
+ */
+const GUIDE_MECHANICS = [
+  ['O que se vende', 'Não um papel, um compromisso. Vender uma put é receber o prêmio hoje e assumir a obrigação de comprar as ações pelo strike, se o comprador exercer. O direito é dele; a obrigação é sua.',
+    'Você não pode desistir. Sair da obrigação só recomprando a mesma série no mercado, o que depende de haver alguém vendendo.'],
+  ['O que a corretora exige', 'Conta com derivativos habilitados: assinar o termo de opções e ter perfil de investidor compatível. Em muitas corretoras a tela de opções nem aparece antes disso.',
+    'Venda de put pede garantia depositada, então a conta precisa ter o que dar em garantia antes da ordem, não depois.'],
+  ['Como a ordem vai', 'Pelo código da série, em quantidade múltipla de 100, e sempre <b>limitada</b> no prêmio. O livro de opções é raso: uma ordem a mercado varre o que houver.',
+    'A corretagem de opções costuma existir mesmo onde a de ações é zero, e a tabela é por ordem, não por lote. Vale conferir antes de fatiar a operação em várias ordens.'],
+  ['Onde a opção fica', 'Na central depositária da B3, registrada no seu CPF, como qualquer ação. A corretora é intermediária, não guardiã: se ela quebrar, a posição continua sendo sua na B3.',
+    'No extrato, a posição vendida aparece negativa — você é o <i>lançador</i> da série. O comprador é o <i>titular</i>.'],
+  ['A garantia', 'A B3 calcula a margem por risco da carteira inteira, não por uma fórmula fixa, e a recalcula todo dia. Aceita dinheiro, Tesouro, ações e outros ativos, cada um com deságio.',
+    'Por isso a tela trabalha com strike × quantidade em caixa: não é a exigência da B3, é a disciplina de quem vende put para comprar a ação. Com caixa cheio, chamada de margem não acontece.'],
+  ['O prêmio', 'Entra na liquidação do negócio, e não no mesmo instante. Confira no extrato da corretora qual dia ele aparece — para opções a liquidação é mais rápida que a das ações.',
+    'Opção de ação não tem ajuste diário: o prêmio é pago uma vez, no início. O que varia dia a dia é a garantia exigida, não o caixa.'],
+  ['Enquanto está aberta', 'A posição é marcada a mercado no extrato, com valor negativo enquanto a série valer alguma coisa. Esse número não é prejuízo: é o custo de encerrar hoje.',
+    'O resultado só existe de verdade em dois momentos — quando você recompra a série, ou quando ela vence.'],
+  ['Sair antes do fim', 'Operação inversa: comprar a mesma série, na mesma quantidade. A posição zera e o resultado é o prêmio recebido menos o prêmio pago menos os custos.',
+    'É o número que o cartão chama de <b>recomprar custa</b>. Não precisa ser tudo: recomprar metade dos lotes reduz a obrigação pela metade.'],
+  ['Os quatro avisos', 'Com o vigia ligado, cada posição aberta é reprecificada de minuto em minuto no servidor e rende até quatro mensagens, cada uma uma vez só: <b>prêmio capturado</b> chegou ao gatilho e dá para recomprar; <b>resultado contra</b> passou de um prêmio inteiro no vermelho; <b>delta</b> passou do limite e a série virou risco de exercício; <b>a ação tocou o strike</b>.',
+    'Os dois primeiros dizem quando encerrar com lucro ou cortar; o terceiro é o aviso de rolar; o quarto é só um marco, porque tocar o strike não exerce ninguém. Uma vez por posição e por tipo: uma ação que fica oscilando em volta do strike avisa uma vez, não a cada minuto.'],
+  ['Put de ação na B3 é europeia', 'Só pode ser exercida no vencimento. Por mais que a ação caia antes disso, ninguém exerce você no meio do caminho — é a coluna <b>Mod.</b> das listas de opções, <i>E</i> em toda put de ação.',
+    'A call é que costuma ser americana, exercível a qualquer momento. Quem vende put tem uma data única para se preocupar, e é a terceira sexta-feira do mês nas séries mensais.'],
+  ['No dia do vencimento', 'A ação fechando <b>acima</b> do strike, a put vira pó: nada a fazer, nada a pagar, o prêmio inteiro fica e a garantia libera.',
+    'Fechando <b>abaixo</b>, a B3 exerce automaticamente as opções dentro do dinheiro e sorteia entre os lançadores quem entrega. Com a série vendida em aberto, conte com ser exercido.'],
+  ['Sendo exercido', 'Você compra as ações pelo strike, na quantidade vendida. A compra liquida como qualquer negócio à vista, em D+2, e o dinheiro precisa estar lá nesse dia.',
+    'As ações entram na sua custódia e o prêmio recebido abate o custo de aquisição — é exatamente a coluna <b>Entrada</b>, strike menos prêmio. Confirme no informe de rendimentos da corretora como ela registrou.'],
+  ['Não querendo ser exercido', 'Recompre a série antes do fim do pregão de vencimento. Depois do encerramento não há mais o que fazer: o exercício é automático.',
+    'É por isso que a regra <b>Rolar</b> aparece faltando poucos dias úteis com delta ainda alto. Rolar é recomprar a atual e vender outra, mais longa ou de strike menor, de preferência sem custo líquido.'],
+  ['Os custos', 'Corretagem e taxas da B3 na venda, de novo na recompra, e mais uma vez na compra das ações se houver exercício — essa última com os custos de um negócio à vista normal.',
+    'Algumas corretoras cobram taxa própria de exercício. São esses números, e só esses, que entram em <b>Custos</b> na Calculadora.'],
+  ['O imposto', 'Opção é apurada por mês: somam-se ganhos e perdas do mês, e o que sobrar positivo paga 15% (20% em day trade) por DARF até o último dia útil do mês seguinte.',
+    'A isenção de R$ 20 mil em vendas é só para ações à vista e não vale para opções. Perdas anteriores compensam ganhos futuros da mesma modalidade, o que torna o controle mensal obrigatório.'],
+  ['O que pode dar errado', 'Não haver ponta para recomprar numa série parada; a ação abrir em gap muito abaixo do strike; a garantia subir e virar chamada de margem numa venda sem caixa cheio.',
+    'A perda máxima de uma put vendida é o strike menos o prêmio, vezes a quantidade, e acontece com a ação a zero. É um número grande, e é o motivo de a <b>Entrada</b> ser a última pergunta antes da ordem.'],
+];
+
+const GUIDE_TRAPS = [
+  ['Prêmio marcado <i class="est">últ.</i>', 'Um negócio só, possivelmente de outro pregão, sem ninguém do outro lado agora.',
+    'Trate o retorno como indicativo e confira o livro antes de mandar ordem.'],
+  ['Anualizado na casa das centenas', 'Série muito dentro do dinheiro: o prêmio é quase todo valor intrínseco, não renda.',
+    'A faixa padrão já deixa essas de fora. Ver o número não é achar dinheiro na rua.'],
+  ['<i class="est">vol. estimada</i> na série', 'A série não formou preço próprio e herdou a volatilidade mediana do vencimento.',
+    'O delta dela é palpite informado, não medida. Prefira série que negociou.'],
+  ['Prêmio de ontem, ação de agora', 'O arquivo da B3 é de fechamento; a cotação do topo é de agora.',
+    'Quanto mais a ação andou desde o pregão, menos o prêmio serve de referência. Compare a distância com o que a ação já fez hoje.'],
+  ['Delta lido como probabilidade', 'O delta é a inclinação do modelo, não uma chance: ele supõe a volatilidade de hoje parada até o fim e não sabe do dividendo que desconta a ação no meio da janela.',
+    'Use o delta para ordenar risco entre strikes, não como a chance real de exercício.'],
+  ['Data marcada dentro da janela', 'Duas datas mexem na ação e não estão no prêmio: o balanço, que faz o preço saltar sem dizer para que lado, e a data-ex do provento, que desconta a ação do valor distribuído e empurra a put para dentro do dinheiro.',
+    'O aviso aparece no quadro, na calculadora e na posição quando a data cai antes do vencimento. Vencimento anterior à data evita o pedaço; quem vende prêmio às vezes quer justamente atravessar o balanço, porque é isso que engorda a volatilidade implícita. A data-ex não tem esse consolo: o desconto é certo e o modelo daqui não o prevê. A data de balanço só aparece quando a fonte a publica para aquele ativo — ausência de aviso não é garantia de pregão limpo.'],
+  ['Volatilidade lida sem a régua do próprio ativo', 'Uma vol. de 40% não é cara nem barata: é cara num ativo que passou o ano em 20% e barata num que passou em 60%.',
+    'O cartão <b>IV Rank</b> resolve isso comparando a volatilidade de hoje com a faixa do último ano do mesmo ativo — 0% é a mínima do ano, 100% a máxima. Rank alto é prêmio gordo, bom para quem vende e ruim para quem compra; rank baixo é o contrário. A faixa se estica com um único dia de pânico, então o resumo também traz a mediana. A série é montada do arquivo anual da B3 e precisa de ao menos 20 pregões para existir.'],
+  ['Comprar a ação assim que ela tocar o strike', 'Não zera nada. A obrigação da put continua aberta e você passa a ter a ação <i>mais</i> a obrigação de comprar outro tanto no vencimento — exposição dobrada, não protegida.',
+    'Quem vende put já escolheu comprar a ação pelo strike, e a data disso é o vencimento. Querendo a ação antes, o caminho é recomprar a série e comprar as ações no mercado; querendo sair do risco, é só recomprar a série.'],
+  ['Vencimento a poucos dias úteis', 'Perto do fim, o delta vira degrau: uma queda pequena muda muito a chance de exercício.',
+    'O prêmio que sobra ali costuma não pagar o susto.'],
+];
+
+const guideRows = (rows) => `
+  <table>
+    <tbody>${rows.map(([head, lead, note]) => `
+      <tr>
+        <th scope="row">${head}</th>
+        <td>${lead}${note ? `<span class="method__alt">${note}</span>` : ''}</td>
+      </tr>`).join('')}
+    </tbody>
+  </table>`;
+
+/*
+ * A mesma operação contada com os números do quadro de agora, um lote só. Sai da série
+ * que mais negociou dentro da faixa, porque é a que teria ponta para ser executada.
+ */
+function guideWalkthrough(book, visible) {
+  const tradable = visible.filter((one) => one.premium > 0 && one.days > 0);
+  const busiest = (rows) => rows.reduce((top, one) => (
+    one.trades > (top?.trades ?? -1) ? one : top), null);
+  /*
+   * Um vencimento de dois dias com um prêmio parado anualiza para um número que ninguém
+   * acredita, e um exemplo só vale o que valem os números dentro dele.
+   */
+  const pick = busiest(tradable.filter((one) => one.days >= 5 && one.vol > 0 && one.vol < 1))
+    ?? busiest(tradable);
+  if (!pick) {
+    return '<p>Nenhuma série da faixa negociou hoje, então não há exemplo honesto para montar.</p>';
+  }
+  const gross = pick.premium * LOT;
+  const capital = pick.strike * LOT;
+  const below = pick.strike - 1;
+  /* Poucos dias úteis viram um número anual grande demais para significar alguma coisa. */
+  const annual = pick.days >= 5
+    ? ` — ${percent(pick.annual * 100)} na régua anual`
+    : ' — com tão poucos dias, a régua anual não diz nada';
+  const loss = (below - pick.entry) * LOT;
+  return [
+    `<b>Vender 1 lote de ${pick.ticker}</b> — put de ${book.ticker}, strike ${
+      plain(pick.strike)}, vencendo em ${dayLabel(pick.expiry)}, a ${pick.days} dias úteis.`,
+    `<b>Entra agora:</b> ${money(gross)} de prêmio, 100 ações a ${plain(pick.premium)}, menos a
+     corretagem. <b>Fica preso:</b> ${money(capital)}, o strike do lote, que é o que você
+     precisa ter para comprar a ação se for exercido.`,
+    `<b>Até o pregão de vencimento nada acontece</b>, porque put de ação na B3 é europeia.
+     A posição aparece marcada a mercado no extrato, e a tela mostra quanto custaria
+     recomprá-la hoje.`,
+    `<b>Vencendo acima de ${plain(pick.strike)}:</b> a put vira pó. Você fica com os
+     ${money(gross)}, ${percent(pick.return * 100)} sobre o capital preso em ${pick.days} dias
+     úteis${annual}. Não há o que fazer nem o que pagar.`,
+    `<b>Vencendo abaixo:</b> você compra as 100 ações a ${plain(pick.strike)}, desembolsa
+     ${money(capital)} em D+2 e fica com a ação a ${plain(pick.entry)} de custo, contando o
+     prêmio. Com a ação a ${plain(below)} no dia, isso é ${money(loss)} de resultado.`,
+    `<b>No pior caso</b>, a ação a zero, a perda do lote é ${money(pick.entry * LOT)}. É o
+     número que decide se a série serve: só venda em strike cuja entrada de ${
+      plain(pick.entry)} você pagaria pela ação de qualquer jeito.`,
+  ].map((line) => `<p>${line}</p>`).join('');
+}
+
+/* What the guide says, said about the board on screen right now. */
+function guideToday(book, onBoard, visible) {
+  if (!book) {
+    return '<p>Nenhum ativo seguido, então não há quadro para ler junto com o guia.</p>';
+  }
+  const traded = onBoard.filter((one) => one.trades > 0).length;
+  const best = visible.reduce((top, one) => ((one.annual ?? -1) > (top?.annual ?? -1) ? one : top), null);
+  const term = onBoard[0]?.days ?? 0;
+  const lines = [
+    `<b>${book.ticker}</b> fechou a ${money(book.close)} no pregão de ${dayLabel(book.session)}${
+      book.live && book.live !== book.close ? ` e está a ${money(book.live)} agora` : ''}.
+     O vencimento aberto é ${dayLabel(ui.expiry)}, a ${term} dias úteis, com ${onBoard.length}
+     ${onBoard.length === 1 ? 'série listada' : 'séries listadas'} e ${traded} com negócio no pregão.`,
+    `Com ${BAND_NOTES[ui.band]}${ui.liquid ? ' e só o que negociou' : ''}, ${
+      visible.length === 0 ? 'nenhuma série passa' : visible.length === 1 ? 'uma série passa'
+        : `${visible.length} séries passam`} o filtro.`,
+  ];
+  if (best && best.premium != null) {
+    lines.push(`A que mais paga ali é <b>${best.ticker}</b>, strike ${plain(best.strike)}${
+      best.delta == null ? '' : ` e delta ${ratio(Math.abs(best.delta))}`}: prêmio de ${
+      plain(best.premium)} por ação, ${percent(best.return * 100)} sobre o strike em ${
+      best.days} dias úteis, ${percent(best.annual * 100)} na régua anual. Sendo exercida, a
+      ação entra a ${plain(best.entry)}, ${plainSigned((best.entry / book.live - 1) * 100)}%
+      contra o preço de agora, e o lote de 100 imobiliza ${money(best.strike * 100)}.`);
+    if (!best.quoted) {
+      lines.push('Esse prêmio é um último negócio, não um meio de livro: confirme a ponta antes de contar com ele.');
+    }
+  }
+  return lines.map((line) => `<p>${line}</p>`).join('');
+}
+
+function renderOptionGuide(book, onBoard, visible) {
+  $('#optGuide').innerHTML = `
+    <section class="method method--guide">
+      <h2>Como ler o quadro</h2>
+      <p>
+        A tela lista as puts que a B3 publicou para o ativo seguido, um quadro por
+        vencimento. Vender uma put é receber um prêmio hoje pelo compromisso de comprar a
+        ação pelo strike até o vencimento: enquanto a ação ficar acima do strike, o prêmio
+        é o resultado; abaixo dele, você compra a ação — e o preço dessa compra é a coluna
+        <b>Entrada</b>. Strike, delta e vencimento são as três colunas em que a escolha é
+        feita; o resto do quadro existe para conferir cada uma delas.
+      </p>
+      <div class="scroll">${guideRows(GUIDE_COLUMNS)}</div>
+
+      <h3>O caminho completo, da escolha ao vencimento</h3>
+      <p>
+        Dez passos, sempre os mesmos, em quatro telas e na corretora. Os detalhes de cada
+        um estão nas seções seguintes; esta tabela é a ordem em que eles acontecem.
+      </p>
+      <div class="scroll">${guideRows(GUIDE_FLOW)}</div>
+
+      <h3>Como escolher uma série</h3>
+      <p>Nesta ordem, porque cada passo só faz sentido depois do anterior.</p>
+      <div class="scroll">${guideRows(GUIDE_STEPS)}</div>
+
+      <h3>Quando sair, depois de vendida</h3>
+      <p>
+        As regras que a aba <b>Posições</b> aplica a cada operação aberta, na ordem em que
+        são testadas: vale a primeira que bater, e é ela que aparece na etiqueta do cartão.
+      </p>
+      ${guideRows(EXIT_RULES.sell.map((rule) => [rule.verdict, rule.why, '']))}
+
+      <h3>A mecânica, fora da tela</h3>
+      <p>
+        O que acontece na corretora, na B3 e na sua conta — do que é preciso ter antes da
+        primeira ordem até o que fazer no dia em que a put é exercida.
+      </p>
+      <div class="scroll">${guideRows(GUIDE_MECHANICS)}</div>
+
+      <h3>Uma operação inteira, com os números de hoje</h3>
+      ${guideWalkthrough(book, visible)}
+
+      <h3>No quadro de agora</h3>
+      ${guideToday(book, onBoard, visible)}
+
+      <h3>Onde o número engana</h3>
+      <div class="scroll">${guideRows(GUIDE_TRAPS)}</div>
+
+      <h3>De onde vêm os números</h3>
+      <p>
+        Strike, vencimento, último negócio, melhores ofertas e quantidade negociada saem do
+        arquivo de fechamento que a B3 publica a cada pregão — só o que negociou naquele dia
+        está lá. A cotação da ação no topo vem do mesmo proxy que cota o resto do site, e é
+        de agora. A B3 não publica gregas: a volatilidade implícita é invertida do prêmio de
+        cada série por bisseção e o delta é recalculado com o preço de agora e os dias úteis
+        que faltam. O juro do modelo é o CDI do dia, do Banco Central. Com um terminal
+        MetaTrader 5 ligado à ponte <b>mt5feed.py</b>, as séries em que há posição aberta
+        deixam de ser estimadas e passam a ser marcadas pela cotação do próprio terminal,
+        e o cartão diz qual dos dois preços está usando. Nada aqui é recomendação, e o
+        delta é um modelo, não a probabilidade real de exercício.
+      </p>
+    </section>`;
+}
+
+/* -------------------------------------------------- the trade desk */
+
+/* B3 quotes equity options per share and trades them in lots of a hundred. */
+const LOT = 100;
+
+/*
+ * Pricing a chain inverts a volatility per series, so the same share is not priced twice
+ * in one paint. The stamp of what was fetched is what makes a cached book stale.
+ */
+let deskBooks = { stamp: '', books: new Map() };
+
+function bookOf(ticker) {
+  const stamp = `${chains.at}:${quotes.at}:${spots.at}:${today()}`;
+  if (deskBooks.stamp !== stamp) deskBooks = { stamp, books: new Map() };
+  if (!deskBooks.books.has(ticker)) deskBooks.books.set(ticker, optionBook(ticker));
+  return deskBooks.books.get(ticker);
+}
+
+const seriesOf = (ticker, code) => bookOf(ticker)?.series.find((one) => one.ticker === code) ?? null;
+
+/* A position still open is priced whether or not its share is still being followed. */
+const openTickers = () => [...new Set(optionTrades.filter((t) => t.exit == null).map((t) => t.ticker))];
+const chainTickers = () => [...new Set([...watch, ...openTickers()])];
+
+/* -------- the calculator */
+
+/*
+ * What a deal pays, on the numbers the form carries rather than on the board's own: the
+ * premium is editable because an order fills where it fills, not where the session closed.
+ */
+function dealOf() {
+  const one = ui.under ? seriesOf(ui.under, ui.calc.series) : null;
+  if (!one) return null;
+
+  const book = bookOf(ui.under);
+  const premium = ui.calc.premium ?? one.premium;
+  const qty = ui.calc.qty;
+  if (!(premium > 0) || !(qty > 0)) return null;
+
+  const fees = ui.calc.fees > 0 ? ui.calc.fees : 0;
+  const sold = ui.calc.side === 'sell';
+  const gross = premium * qty;
+  /* Cash in for a sale, cash out for a purchase, costs always against you. */
+  const net = sold ? gross - fees : -(gross + fees);
+  const capital = one.strike * qty;
+  const breakeven = one.strike - premium;
+  const ret = sold ? net / capital : null;
+  const annual = ret != null && one.days > 0 ? (1 + ret) ** (YEAR / one.days) - 1 : null;
+  /* At expiry the put is worth its intrinsic value and nothing else. */
+  const payoff = (spot) => net + (sold ? -1 : 1) * Math.max(0, one.strike - spot) * qty;
+
+  return {
+    one, book, premium, qty, fees, sold, gross, net, capital, breakeven, ret, annual, payoff,
+    live: book?.live ?? null,
+    lots: qty / LOT,
+    chance: one.delta == null ? null : Math.abs(one.delta),
+  };
+}
+
+/* The prices worth naming: where you stand today, where the deal turns, where it hurts. */
+function dealMarks(deal) {
+  const { one, live, breakeven } = deal;
+  const marks = [
+    live == null ? null : [live * 1.1, 'ação 10% acima'],
+    live == null ? null : [live, 'ação onde está'],
+    [one.strike, 'no strike'],
+    [breakeven, 'no zero a zero'],
+    live == null ? null : [live * 0.9, 'ação 10% abaixo'],
+    live == null ? null : [live * 0.8, 'ação 20% abaixo'],
+  ].filter(Boolean);
+  const seen = new Set();
+  return marks
+    .filter(([price]) => price > 0 && !seen.has(price.toFixed(2)) && seen.add(price.toFixed(2)))
+    .sort((a, b) => b[0] - a[0]);
+}
+
+/*
+ * The result against the share's price at expiry, sampled along the range that matters:
+ * from a fifth below whichever of strike, break-even and today's price is lowest, to a
+ * fifth above the highest. Below the strike the line is a slope and above it a flat, and
+ * the point where it crosses zero is the break-even the tiles name.
+ */
+function payoffPoints(deal) {
+  const { one, payoff, breakeven, live } = deal;
+  const low = Math.max(0.01, Math.min(breakeven, one.strike, live ?? one.strike) * 0.8);
+  const high = Math.max(one.strike, live ?? one.strike) * 1.2;
+  const steps = 60;
+  const points = [];
+  for (let step = 0; step <= steps; step += 1) {
+    const spot = low + ((high - low) * step) / steps;
+    const value = payoff(spot);
+    points.push({
+      x: spot,
+      y: value,
+      html: `<b>${money(value)}</b><span>com a ação a ${plain(spot)} no vencimento</span>`,
+    });
+  }
+  return { points, low, high };
+}
+
+function payoffChart(deal) {
+  const { points, low, high } = payoffPoints(deal);
+  const values = points.map((point) => point.y);
+  return `
+    <div class="chart-wrap">
+      <canvas id="payoffChart" height="188"></canvas>
+      <div class="chart-tip" id="payoffTip" hidden></div>
+    </div>
+    <p class="pane__note">Eixo horizontal: a ação de ${plain(low)} a ${plain(high)} no
+      vencimento. Resultado entre ${money(Math.min(...values))} e ${money(Math.max(...values))}.</p>`;
+}
+
+/* Drawn after the markup lands: a canvas has no width until it is in the page. */
+function paintPayoff(deal) {
+  const { one, breakeven, live } = deal;
+  const { points } = payoffPoints(deal);
+  const rules = [
+    { x: one.strike, label: `strike ${plain(one.strike)}`, tone: 'mid' },
+    { x: breakeven, label: `zero a zero ${plain(breakeven)}`, tone: 'accent' },
+    ...(live == null ? [] : [{ x: live, label: `hoje ${plain(live)}`, tone: 'flat' }]),
+  ];
+  chartJob('payoff', () => drawCurve($('#payoffChart'), points, {
+    tip: $('#payoffTip'), zero: true, signFill: true, rules, formatX: plain,
+  }));
+}
+
+function dealTiles(deal) {
+  const { one, sold, net, capital, breakeven, ret, annual, live, chance } = deal;
+  return [
+    [sold ? 'Prêmio líquido' : 'Custo da compra', money(Math.abs(net)),
+      `${deal.lots.toLocaleString('pt-BR')} ${deal.lots === 1 ? 'lote' : 'lotes'} · ${
+        plain(deal.premium)} por ação${deal.fees ? ` · ${money(deal.fees)} de custos` : ''}`],
+    [sold ? 'Capital imobilizado' : 'Risco máximo', money(sold ? capital : Math.abs(net)),
+      sold ? `strike ${plain(one.strike)} × ${deal.qty} ações` : 'o prêmio pago, e nada além dele'],
+    ['Retorno sobre o capital', ret == null ? dash : percent(ret * 100),
+      annual == null ? 'sem prazo para anualizar' : `${percent(annual * 100)} na régua anual`],
+    ['Zero a zero', plain(breakeven),
+      live == null ? 'sem cotação da ação' : `${plainSigned((breakeven / live - 1) * 100)} contra ${plain(live)}`],
+    ['Prazo', `${one.days} du`, `vence em ${dayLabel(one.expiry)}`],
+    [sold ? 'Chance de exercício' : 'Chance de terminar valendo',
+      chance == null ? dash : pct(chance),
+      chance == null ? 'sem delta' : `delta ${ratio(chance)}, pelo modelo`],
+  ];
+}
+
+function renderCalcOut() {
+  const deal = dealOf();
+  if (!deal) {
+    $('#calcOut').innerHTML = `
+      <div class="blank">
+        <h1>Escolha uma série</h1>
+        <p>${ui.under
+    ? 'Pegue a série no seletor acima e confira o prêmio: o cálculo sai dele e da quantidade.'
+    : 'Siga um ativo para ter séries a simular.'}</p>
+      </div>`;
+    return;
+  }
+
+  const { one, sold, net, payoff, live } = deal;
+  const dated = eventsBefore(ui.under, one.expiry);
+  const marks = dealMarks(deal).map(([price, label]) => {
+    const value = payoff(price);
+    return `
+      <tr>
+        <td class="n">${plain(price)}</td>
+        <td>${label}${live == null ? '' : ` <span class="void">${plainSigned((price / live - 1) * 100)}</span>`}</td>
+        <td class="n ${value > 0 ? 'delta--up' : value < 0 ? 'delta--down' : ''}">${money(value)}</td>
+        <td>${price < one.strike
+    ? (sold ? `exercido: compra ${deal.qty} ações a ${plain(one.strike)}` : 'a put vale, você exerce')
+    : (sold ? 'a put vira pó, o prêmio fica' : 'a put vira pó, o prêmio se perde')}</td>
+      </tr>`;
+  }).join('');
+
+  $('#calcOut').innerHTML = `
+    <div class="tiles">${dealTiles(deal).map(tile).join('')}</div>
+
+    <div class="panes">
+      <section class="pane pane--wide">
+        <h4>Resultado no vencimento</h4>
+        ${payoffChart(deal)}
+      </section>
+      <section class="pane">
+        <h4>O que acontece</h4>
+        <ul class="notes">
+          <li>${sold
+    ? `Você recebe ${money(Math.abs(net))} hoje. Enquanto ${one.ticker.slice(0, 5)} ficar acima de ${
+      plain(one.strike)} no vencimento, esse é o resultado inteiro.`
+    : `Você paga ${money(Math.abs(net))} hoje. Abaixo de ${plain(one.strike)} a put passa a valer, e
+       abaixo de ${plain(deal.breakeven)} o resultado vira positivo.`}</li>
+          <li>${sold
+    ? `Abaixo de ${plain(one.strike)} você compra ${deal.qty} ${deal.qty === 1 ? 'ação' : 'ações'} a
+       ${plain(one.strike)}, o que sai por ${money(deal.capital)}; com o prêmio, a ação entra a
+       ${plain(deal.breakeven)}.`
+    : 'Acima do strike a perda é o prêmio pago, e só ele.'}</li>
+          <li>${sold
+    ? `A perda cresce real a real abaixo de ${plain(deal.breakeven)}: com a ação a zero, ${
+      money(payoff(0))}.`
+    : `O ganho cresce real a real abaixo de ${plain(deal.breakeven)}: com a ação a zero, ${
+      money(payoff(0))}.`}</li>
+          <li>${one.quoted
+    ? 'O prêmio sugerido é o meio entre compra e venda no fechamento.'
+    : 'O prêmio sugerido é um último negócio, sem as duas pontas no livro: confira antes de mandar ordem.'}</li>
+          ${dated.map((event) => `<li>${EVENT_KINDS[event.kind].say(ui.under, event)
+  } Um vencimento anterior à data evita esse pedaço.</li>`).join('')}
+        </ul>
+      </section>
+    </div>
+
+    <div class="sheet">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col" class="n">Ação a</th>
+            <th scope="col">Cenário</th>
+            <th scope="col" class="n">Resultado</th>
+            <th scope="col">O que acontece</th>
+          </tr>
+        </thead>
+        <tbody>${marks}</tbody>
+      </table>
+    </div>
+
+    <p class="pane__note">
+      Tudo aqui é o resultado <b>no vencimento</b>: antes dele o prêmio da série oscila com o
+      preço da ação e com a volatilidade, e encerrar a operação mais cedo paga o que o livro
+      estiver pedindo naquele momento. Custos de corretagem e impostos entram só pelo campo
+      Custos.
+    </p>`;
+  paintPayoff(deal);
+}
+
+function renderCalc(book) {
+  const series = book?.series ?? [];
+  if (!series.some((one) => one.ticker === ui.calc.series)) {
+    ui.calc.series = series[0]?.ticker ?? '';
+    ui.calc.premium = null;
+  }
+
+  const groups = {};
+  series.forEach((one) => { (groups[one.expiry] ??= []).push(one); });
+  $('#calcSeries').innerHTML = Object.keys(groups).sort().map((expiry) => `
+    <optgroup label="${dayLabel(expiry)} · ${groups[expiry][0].days} du">
+      ${groups[expiry]
+    .slice()
+    .sort((a, b) => b.strike - a.strike)
+    .map((one) => `<option value="${one.ticker}"${one.ticker === ui.calc.series ? ' selected' : ''}>${
+      one.ticker} · strike ${plain(one.strike)}${
+      one.delta == null ? '' : ` · Δ ${ratio(Math.abs(one.delta))}`}${
+      one.premium == null ? '' : ` · ${plain(one.premium)}`}</option>`)
+    .join('')}
+    </optgroup>`).join('');
+
+  [...$('#calcSide').children]
+    .forEach((button) => button.classList.toggle('is-on', button.dataset.side === ui.calc.side));
+  if (!$('#calcAt').value) $('#calcAt').value = today();
+  /* The premium field is only written when it has nothing of the user's in it. */
+  const one = seriesOf(ui.under, ui.calc.series);
+  if (ui.calc.premium == null && one?.premium != null) $('#calcPremium').value = one.premium.toFixed(2);
+
+  $('#period').textContent = ui.under ? `${ui.under} · simulação` : '';
+  /* The strip reads the expiry of the series in the seletor, not the board's own. */
+  if (book && book.series.length) paintOptionSummary(book, one?.expiry ?? book.expiries[0]);
+  else $('#optionSummary').innerHTML = '';
+  renderCalcOut();
+}
+
+/* -------- the share, while the session runs */
+
+/*
+ * A position open is priced from whatever is closest to the market. Best is the series
+ * itself, quoted by a MetaTrader 5 terminal through mt5feed.py. Without one, the chain is
+ * a single file a day, so the series is modelled instead: the volatility the session's
+ * premium implied, put back into the model at the price the share is trading at now. The
+ * second is an estimate and every surface says so; the first is a price.
+ */
+const LIVE_TICK = 60000;
+let liveTimer = null;
+
+async function loadLive(tickers) {
+  if (!tickers.length) return;
+  try {
+    const response = await fetch(`api/live?tickers=${tickers.join(',')}`);
+    if (!response.ok) return;
+    spots = { at: Date.now(), data: { ...spots.data, ...(await response.json()) } };
+  } catch (error) {
+    /* No live price is the session's close, which is what the board reads anyway. */
+  }
+}
+
+/* Series are replaced, never merged: one that stopped being quoted must stop showing. */
+async function loadMarks(series) {
+  if (!series.length) return;
+  try {
+    const response = await fetch(`api/marks?series=${series.join(',')}`);
+    if (!response.ok) return;
+    const payload = await response.json();
+    seriesQuotes = { at: Date.now(), data: payload.marks ?? {}, feed: payload.feed ?? null };
+  } catch (error) {
+    /* No terminal is the ordinary case, and the model covers it. */
+  }
+}
+
+const openSeries = () => [...new Set(optionTrades.filter((t) => t.exit == null).map((t) => t.series))];
+
+/*
+ * The operations are the server's, not the tab's: the watcher has to keep reading them
+ * with the browser closed, so data/trades.json is the record and this screen is a view of
+ * it. localStorage stays as a mirror, for a page opened without serve.py behind it, and
+ * whatever it still holds from before the ledger moved is handed over once, on first load.
+ */
+let deskOnline = false;
+
+function takeDesk(payload) {
+  if (!payload || !Array.isArray(payload.trades)) return false;
+  const { trades, alerts: set, ...rest } = payload;
+  optionTrades = trades;
+  alerts = { on: !!set?.on,
+    trigger: Number(set?.trigger) || ALERT_DEFAULTS.trigger,
+    ceiling: Number(set?.ceiling) || ALERT_DEFAULTS.ceiling };
+  alertState = { ...rest, ...alerts };
+  deskOnline = true;
+  write(STORE.optionTrades, optionTrades);
+  write(STORE.optionAlerts, alerts);
+  return true;
+}
+
+/* A server that is not there is not an error: the page keeps its own copy and says so. */
+function deskOffline() {
+  deskOnline = false;
+  alertState = null;
+  return false;
+}
+
+async function readDesk() {
+  try {
+    const response = await fetch('api/trades');
+    return response.ok ? takeDesk(await response.json()) : deskOffline();
+  } catch (error) {
+    return deskOffline();
+  }
+}
+
+async function deskDo(body) {
+  try {
+    const response = await fetch('api/trades', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return response.ok ? takeDesk(await response.json()) : deskOffline();
+  } catch (error) {
+    return deskOffline();
+  }
+}
+
+/* The first read is also the handover: anything this browser still holds alone goes up. */
+async function loadDesk() {
+  const mine = optionTrades;
+  if (!await readDesk()) return;
+  const known = new Set(optionTrades.map((one) => one.id));
+  const orphans = mine.filter((one) => !known.has(one.id));
+  if (orphans.length) await deskDo({ op: 'import', trades: orphans });
+}
+
+async function refreshLive() {
+  await Promise.all([loadLive(openTickers()), loadMarks(openSeries())]);
+  /* The ledger is read back every tick: the watcher may have fired since the last one. */
+  await readDesk();
+  paintDots();
+  if (ui.optView === 'book') renderOptionBook();
+}
+
+/*
+ * The poll runs only while this view is the one being read and the tab is in front: a
+ * minute is the shortest the price endpoint answers anything new in anyway.
+ */
+function scheduleLive() {
+  clearTimeout(liveTimer);
+  if (ui.optView !== 'book' || document.hidden || !openTickers().length) return;
+  liveTimer = setTimeout(refreshLive, LIVE_TICK);
+}
+
+const spotOf = (ticker) => spots.data[ticker]?.price ?? bookOf(ticker)?.live ?? null;
+
+/* -------- what is open, and when to leave it */
+
+/*
+ * When to close a sold put, in the order the answers matter: a threat first, then a
+ * position that has already paid, then the ones that only need watching. Each rule reads
+ * the position and says why in the same words the screen shows.
+ */
+const EXIT_RULES = {
+  sell: [
+    { verdict: 'Encerrar ou rolar', tone: 'bad',
+      when: (p) => p.delta != null && p.delta >= 0.45,
+      why: 'O delta passou de 0,45: a série chegou perto do dinheiro e o exercício deixou de ser improvável. Recomprar agora custa caro, e esperar costuma custar mais.' },
+    { verdict: 'Rever a posição', tone: 'bad',
+      when: (p) => p.result != null && p.opened > 0 && p.result <= -2 * p.opened,
+      why: 'A perda aberta já é o dobro do prêmio recebido. O cenário que justificou a venda mudou, e o prêmio não volta a cobrir isso.' },
+    { verdict: 'Rolar', tone: 'mid',
+      when: (p) => p.left <= 5 && p.delta != null && p.delta >= 0.15,
+      why: 'A poucos dias úteis do vencimento o delta vira degrau: uma queda pequena da ação muda muito o resultado, e o prêmio que sobra não paga esse risco.' },
+    { verdict: 'Deixar vencer', tone: 'good',
+      when: (p) => p.left <= 3 && p.delta != null && p.delta <= 0.05,
+      why: 'Faltam poucos dias e o strike está longe. Recomprar só gastaria corretagem para encerrar algo que tende a virar pó sozinho.' },
+    { verdict: 'Encerrar', tone: 'good',
+      when: (p) => p.captured != null && p.captured >= 0.8 && p.spent < 0.8,
+      why: 'Já capturou 80% ou mais do prêmio e ainda sobra prazo. O que resta a ganhar é pouco perto do risco que continua aberto até o vencimento.' },
+    { verdict: 'Atenção', tone: 'mid',
+      when: (p) => p.live != null && p.live < p.entry,
+      why: 'A ação está abaixo da entrada. Sendo exercido agora, a posição em ação nasce no prejuízo — o que só é aceitável se o preço for um que você queria pagar.' },
+    { verdict: 'Deixar correr', tone: 'good',
+      when: () => true,
+      why: 'Delta baixo, prêmio ainda por capturar e prazo pela frente. Nada aqui pede ação: o tempo passando é o que trabalha a favor.' },
+  ],
+  buy: [
+    { verdict: 'Realizar', tone: 'good',
+      when: (p) => p.captured != null && p.captured >= 1,
+      why: 'A put já dobrou de valor. Realizar trava o ganho antes que o tempo o devolva.' },
+    { verdict: 'Encerrar', tone: 'bad',
+      when: (p) => p.left <= 5 && p.delta != null && p.delta <= 0.15,
+      why: 'Perto do vencimento e longe do dinheiro: o que sobra de prêmio é quase todo tempo, e tempo é o que acaba primeiro.' },
+    { verdict: 'Rever a posição', tone: 'bad',
+      when: (p) => p.captured != null && p.captured <= -0.5,
+      why: 'Metade do prêmio pago já se foi. Ou a tese mudou, ou o prazo era curto demais para ela.' },
+    { verdict: 'Deixar correr', tone: 'good',
+      when: () => true,
+      why: 'A proteção segue de pé e ainda há prazo. Put comprada perde valor todo dia, então o prazo é o que há para vigiar.' },
+  ],
+};
+
+const verdictOf = (position) => EXIT_RULES[position.side].find((rule) => rule.when(position));
+
+/*
+ * A recorded trade against the series as it stands now. A closed trade reads the same
+ * way, with the exit premium the user typed standing in for today's price.
+ */
+function positionOf(trade) {
+  const one = seriesOf(trade.ticker, trade.series);
+  const book = bookOf(trade.ticker);
+  const open = trade.exit == null;
+  const sold = trade.side === 'sell';
+  const rate = book?.rate ?? 0;
+
+  /* A price of the minute is what makes this live; the session's close only looks it. */
+  const quote = spots.data[trade.ticker];
+  const fresh = quote?.price ?? null;
+  const spot = fresh ?? book?.live ?? null;
+  const total = workdays(trade.at, trade.expiry);
+  const left = open ? (one?.days ?? workdays(today(), trade.expiry)) : 0;
+  const time = left / YEAR;
+
+  /*
+   * Three prices, in the order they deserve to be believed: the series as a terminal is
+   * quoting it right now, the series as the share prices it right now — the volatility the
+   * session's premium implied, put back into the model at the price of this minute — and
+   * the premium the session closed at. Only the middle one is an estimate.
+   */
+  const feed = open ? seriesQuotes.data[trade.series] : null;
+  const quoted = feed && !feed.stale && feed.price > 0 ? feed.price : null;
+  const mark = open && fresh && one?.vol ? putPrice(fresh, trade.strike, rate, one.vol, time) : null;
+  const closed = one?.premium ?? null;
+  const now = open ? (quoted ?? mark ?? closed) : trade.exit;
+  /* A quoted series carries its own volatility, which beats the one the close implied. */
+  const vol = (quoted && fresh ? impliedVol(quoted, fresh, trade.strike, rate, time) : null)
+    ?? one?.vol ?? null;
+  /* What the premium did in your favour: down for a sale, up for a purchase. */
+  const moved = now == null ? null : (sold ? trade.premium - now : now - trade.premium);
+  const opened = trade.premium * trade.qty;
+  const fees = trade.fees ?? 0;
+
+  const position = {
+    ...trade,
+    open,
+    one,
+    now,
+    mark,
+    closed,
+    quoted: quoted != null,
+    feed,
+    estimated: quoted == null && mark != null,
+    moved,
+    opened,
+    fees,
+    result: moved == null ? null : moved * trade.qty - fees,
+    captured: moved == null || !trade.premium ? null : moved / trade.premium,
+    total,
+    left,
+    spent: total > 0 ? Math.min(1, (total - left) / total) : 1,
+    delta: open && fresh && vol
+      ? Math.abs(putDelta(fresh, trade.strike, rate, vol, time))
+      : (one?.delta == null ? null : Math.abs(one.delta)),
+    live: spot,
+    dayMove: quote?.close ? quote.price / quote.close - 1 : null,
+    since: trade.spot ? spot / trade.spot - 1 : null,
+    entry: trade.strike - trade.premium,
+    capital: trade.strike * trade.qty,
+  };
+  position.verdict = open ? verdictOf(position) : null;
+  return position;
+}
+
+/*
+ * The four moments the watcher messages about, in the order they are worth reading. They
+ * are different events and the old single note could not tell them apart: earning the
+ * premium and losing twice it both used to read as "aviso enviado".
+ */
+const ALERT_KINDS = [
+  ['gain', 'good', (shot) => `Bateu ${pct(shot.captured)} do prêmio: dá para recomprar e encerrar.`],
+  ['loss', 'bad', (shot) => `Correu ${pct(Math.abs(shot.captured))} do prêmio contra.`],
+  ['delta', 'mid', (shot) => `Delta passou de ${ratio(Math.abs(shot.delta))} — o risco de exercício subiu o bastante para valer rolar para outro strike.`],
+  ['strike', 'mid', (shot, position) => `A ação tocou o strike de ${plain(position.strike)} (estava em ${
+    plain(shot.spot)}).`],
+];
+
+const sideName = (side) => (side === 'sell' ? 'Venda' : 'Compra');
+
+function positionCard(position) {
+  const { verdict } = position;
+  const fired = alertState?.fired?.[position.id] ?? null;
+  const dated = eventsBefore(position.ticker, position.expiry);
+  const tiles = [
+    ['Resultado aberto', position.result == null ? dash : money(position.result),
+      position.captured == null ? 'série sem preço hoje'
+        : `${pct(Math.max(0, Math.min(1, position.captured)))} do prêmio ${
+          position.side === 'sell' ? 'capturado' : 'ganho'} · ${
+          position.quoted ? 'à cotação da série'
+            : (position.estimated ? 'ao preço de agora' : 'ao fechamento')}`],
+    ['Ação agora', position.live == null ? dash : money(position.live),
+      position.dayMove == null
+        ? `strike ${plain(position.strike)}`
+        : `${plainSigned(position.dayMove * 100)} no dia${position.since == null ? ''
+          : ` · ${plainSigned(position.since * 100)} desde a abertura`}`],
+    ['Série agora', position.now == null ? dash : plain(position.now),
+      position.quoted
+        ? `${position.feed.bid && position.feed.ask
+          ? `livro ${plain(position.feed.bid)} / ${plain(position.feed.ask)}`
+          : 'último negócio no terminal'} · recomprar custa ${money(position.now * position.qty)}`
+        : (position.estimated
+          ? `estimada com a ação a ${plain(position.live)}${position.closed == null ? ''
+            : ` · fechou a ${plain(position.closed)}`}`
+          : (position.now == null ? 'não negociou no pregão'
+            : `recomprar custa ${money(position.now * position.qty)}`))],
+    ['Prêmio de entrada', plain(position.premium),
+      `${position.qty} ações · ${money(position.opened)}${position.fees ? ` · ${money(position.fees)} de custos` : ''}`],
+    ['Delta', position.delta == null ? dash : ratio(position.delta),
+      position.live == null ? 'sem cotação'
+        : `ação a ${plain(position.live)} · strike ${plain(position.strike)}`],
+    ['Prazo', `${position.left} du`,
+      position.total > 0 ? `${pct(position.spent)} do caminho andado · vence ${dayLabel(position.expiry)}`
+        : `vence ${dayLabel(position.expiry)}`],
+    ['Entrada se exercida', plain(position.entry),
+      position.live == null ? 'sem cotação'
+        : `${plainSigned((position.entry / position.live - 1) * 100)} contra o preço de agora`],
+  ];
+
+  /* Three things can be worth saying about one position, and none of them implies the
+     others: what to do about it, that a balance sheet falls inside its life, and that
+     the watcher already messaged about it. */
+  const notes = [];
+  if (verdict) notes.push([verdict.tone, verdict.why]);
+  dated.forEach((event) => notes.push(['bad', EVENT_KINDS[event.kind].say(position.ticker, event)]));
+  ALERT_KINDS.forEach(([kind, tone, say]) => {
+    const shot = fired?.[kind];
+    if (!shot) return;
+    notes.push([shot.ok ? tone : 'bad', `${say(shot, position)} Aviso ${
+      shot.ok ? 'enviado' : 'disparado'} em ${clock(shot.at)}.${
+      shot.ok ? '' : ` O envio falhou: ${shot.error ?? 'sem canal configurado'}.`}`]);
+  });
+
+  return `
+    <article class="card" data-position="${position.id}">
+      <div class="card__head">
+        <span class="card__ticker">${position.series}</span>
+        <span class="tag">${sideName(position.side)}</span>
+        ${verdict ? `<span class="chip chip--${verdict.tone}">${verdict.verdict}</span>` : ''}
+      </div>
+      <p class="card__name">${position.ticker} · strike ${plain(position.strike)} · aberta em ${
+  dayLabel(position.at)}</p>
+      <div class="tiles tiles--tight">${tiles.map(tile).join('')}</div>
+      ${notes.length ? `<ul class="flags">${notes
+    .map(([tone, why]) => `<li class="flag flag--${tone}"><span>${why}</span></li>`)
+    .join('')}</ul>` : ''}
+      <div class="tweak">
+        <label>Prêmio de saída
+          <input type="number" class="cost" data-exit="${position.id}" min="0" step="0.01"
+                 placeholder="aberta" value="${position.exit ?? ''}">
+        </label>
+        <button type="button" class="shed" data-drop="${position.id}" title="Apagar esta operação">×</button>
+      </div>
+    </article>`;
+}
+
+const closedRow = (position) => `
+  <tr>
+    <td class="ticker">${position.series}</td>
+    <td>${sideName(position.side)}</td>
+    <td class="n">${position.qty}</td>
+    <td class="n">${plain(position.premium)}</td>
+    <td class="n">${plain(position.exit)}</td>
+    <td class="n ${position.result > 0 ? 'delta--up' : position.result < 0 ? 'delta--down' : ''}">${
+  money(position.result)}</td>
+    <td>${dayLabel(position.at)}</td>
+    <td>${dayLabel(position.expiry)}</td>
+  </tr>`;
+
+/* Epoch seconds, as a clock reads them: the watcher answers in them. */
+const clock = (at) => new Date(at * 1000)
+  .toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+/*
+ * What the watcher on the server is doing, said before it has anything to say. The
+ * operations live in this browser and the watcher holds no copy of its own, so it only
+ * knows what this page last told it — which is why the bar reports what it answered.
+ */
+function paintAlertBar() {
+  $('#alertOn').checked = alerts.on;
+  if (document.activeElement !== $('#alertAt')) $('#alertAt').value = Math.round(alerts.trigger * 100);
+  if (document.activeElement !== $('#alertCeil')) $('#alertCeil').value = alerts.ceiling.toFixed(2);
+
+  if (!alertState) {
+    $('#alertNote').textContent = 'o vigia não respondeu: as operações ficam só neste navegador.';
+    return;
+  }
+  if (!alerts.on) {
+    $('#alertNote').textContent = 'desligado — nada é enviado.';
+    return;
+  }
+  const channel = alertState.channel
+    ? `por ${alertState.channel}`
+    : 'sem notify.json: a mensagem fica no terminal do servidor';
+  const feed = alertState.feed === 'mt5' ? 'série cotada pelo MT5' : 'série estimada pelo modelo';
+  $('#alertNote').textContent = `${channel} · ${alertState.watching} em vigia · ${feed}${
+    alertState.checked ? ` · última leitura ${clock(alertState.checked)}` : ''} · o vigia segue
+    com o navegador fechado`;
+}
+
+function renderOptionBook() {
+  $('#period').textContent = `${optionTrades.length} ${
+    optionTrades.length === 1 ? 'operação registrada' : 'operações registradas'}`;
+  paintAlertBar();
+  scheduleLive();
+
+  if (!optionTrades.length) {
+    $('#optionSummary').innerHTML = '';
+    $('#optBookOut').innerHTML = `
+      <div class="blank">
+        <h1>Nenhuma operação registrada</h1>
+        <p>Monte a operação na <b>Calculadora</b> e use <b>Registrar operação</b>. A partir daí
+          esta tela acompanha a série dia a dia e diz quando sair dela.</p>
+      </div>`;
+    return;
+  }
+
+  const positions = optionTrades.map(positionOf);
+  const open = positions.filter((p) => p.open);
+  const closed = positions.filter((p) => !p.open).sort((a, b) => b.at.localeCompare(a.at));
+  const sum = (list, read) => list.reduce((total, item) => total + (read(item) ?? 0), 0);
+  const running = sum(open, (p) => p.result);
+  const booked = sum(closed, (p) => p.result);
+  const tied = sum(open.filter((p) => p.side === 'sell'), (p) => p.capital);
+  const acting = open.filter((p) => p.verdict && p.verdict.tone !== 'good');
+
+  $('#optionSummary').innerHTML = [
+    ['Em aberto', String(open.length),
+      open.length ? `${sum(open, (p) => (p.side === 'sell' ? p.opened : -p.opened)) >= 0 ? 'recebidos' : 'pagos'} ${
+        money(Math.abs(sum(open, (p) => (p.side === 'sell' ? p.opened : -p.opened))))} de prêmio` : 'nada aberto'],
+    ['Resultado aberto', money(running),
+      open.some((p) => p.quoted) ? 'se encerrasse tudo à cotação das séries'
+        : (open.some((p) => p.estimated) ? 'se encerrasse tudo ao preço estimado de agora'
+          : 'se encerrasse tudo ao preço do pregão')],
+    ['Capital imobilizado', money(tied), 'strikes das puts vendidas em aberto'],
+    ['Já realizado', money(booked), `${closed.length} ${closed.length === 1 ? 'encerrada' : 'encerradas'}`],
+    ['Pedindo ação', String(acting.length),
+      acting.length ? acting.map((p) => p.series).join(', ') : 'nenhuma posição em alerta'],
+  ]
+    .map(([term, value, note]) => `<div><dt>${term}</dt><dd>${value}<span>${note}</span></dd></div>`)
+    .join('');
+
+  $('#optBookOut').innerHTML = `
+    ${open.length ? `
+      <h2 class="cards__title">Em aberto <span>ordenadas pelo que vence antes</span></h2>
+      <div class="cards">${open
+    .sort((a, b) => a.expiry.localeCompare(b.expiry) || a.series.localeCompare(b.series))
+    .map(positionCard)
+    .join('')}</div>` : ''}
+    ${closed.length ? `
+      <h2 class="cards__title">Encerradas <span>resultado já realizado</span></h2>
+      <div class="sheet">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Série</th>
+              <th scope="col">Lado</th>
+              <th scope="col" class="n">Qtd.</th>
+              <th scope="col" class="n">Entrada</th>
+              <th scope="col" class="n">Saída</th>
+              <th scope="col" class="n">Resultado</th>
+              <th scope="col">Aberta</th>
+              <th scope="col">Vence</th>
+            </tr>
+          </thead>
+          <tbody>${closed.map(closedRow).join('')}</tbody>
+        </table>
+      </div>` : ''}
+    <p class="pane__note">
+      As operações ficam salvas em <code>data/trades.json</code>, no servidor, e o vigia
+      as acompanha mesmo com esta aba fechada. O preço da ação é o de agora e se
+      atualiza a cada minuto enquanto esta aba estiver aberta; o da série é uma estimativa,
+      feita com a volatilidade que o prêmio do último pregão implicou e o preço da ação
+      deste minuto — a B3 só publica o livro de opções depois do fechamento. Preencher
+      <b>prêmio de saída</b> encerra a operação e move o resultado para realizado; apagar
+      remove o registro sem deixar histórico.
+    </p>`;
 }
 
 /* -------------------------------------------------- events */
@@ -2150,30 +4143,198 @@ on('#kinds', 'click', (event) => {
 on('#query', 'input', (event) => { ui.query = event.target.value.trim(); render(); });
 on('#sort', 'change', (event) => { ui.sort = event.target.value; render(); });
 
-let dragDepth = 0;
-addEventListener('dragenter', (event) => {
-  if (![...event.dataTransfer.types].includes('Files')) return;
-  dragDepth++;
-  $('#drop').hidden = false;
+/* Only the screens that read documents take one dropped on them. */
+if ($('#drop')) {
+  let dragDepth = 0;
+  addEventListener('dragenter', (event) => {
+    if (![...event.dataTransfer.types].includes('Files')) return;
+    dragDepth++;
+    $('#drop').hidden = false;
+  });
+  addEventListener('dragover', (event) => event.preventDefault());
+  addEventListener('dragleave', () => { if (--dragDepth <= 0) $('#drop').hidden = true; });
+  addEventListener('drop', (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    $('#drop').hidden = true;
+    ingestFiles([...event.dataTransfer.files]);
+  });
+}
+
+/* ---- the option screen ---- */
+
+const remember = () => { write(STORE.watch, watch); };
+
+on('#unders', 'click', (event) => {
+  const shed = event.target.dataset.shed;
+  if (shed) {
+    watch = watch.filter((ticker) => ticker !== shed);
+    remember();
+    render();
+    return;
+  }
+  const button = event.target.closest('button');
+  if (!button) return;
+  ui.under = button.dataset.under;
+  render();
 });
-addEventListener('dragover', (event) => event.preventDefault());
-addEventListener('dragleave', () => { if (--dragDepth <= 0) $('#drop').hidden = true; });
-addEventListener('drop', (event) => {
-  event.preventDefault();
-  dragDepth = 0;
-  $('#drop').hidden = true;
-  ingestFiles([...event.dataTransfer.files]);
+
+/* A ticker nobody follows yet has no series cached, so following one goes and asks. */
+on('#addUnder', 'change', (event) => {
+  const ticker = event.target.value.trim().toUpperCase();
+  event.target.value = '';
+  if (!/^[A-Z]{4}\d{1,2}$/.test(ticker) || watch.includes(ticker)) return;
+  watch = [...watch, ticker];
+  remember();
+  ui.under = ticker;
+  render();
+  priceAll(true);
 });
+
+on('#expiry', 'change', (event) => { ui.expiry = event.target.value; render(); });
+
+on('#calcSeries', 'change', (event) => {
+  ui.calc.series = event.target.value;
+  ui.calc.premium = null;
+  const one = seriesOf(ui.under, ui.calc.series);
+  $('#calcPremium').value = one?.premium != null ? one.premium.toFixed(2) : '';
+  renderCalcOut();
+});
+
+on('#calcSide', 'click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  ui.calc.side = button.dataset.side;
+  [...event.currentTarget.children].forEach((b) => b.classList.toggle('is-on', b === button));
+  renderCalcOut();
+});
+
+/* The form is written once and only its result is repainted, so typing is never cut off. */
+on('#calcQty', 'input', (event) => { ui.calc.qty = Number(event.target.value) || 0; renderCalcOut(); });
+on('#calcFees', 'input', (event) => { ui.calc.fees = Number(event.target.value) || 0; renderCalcOut(); });
+on('#calcPremium', 'input', (event) => {
+  const value = Number(event.target.value);
+  ui.calc.premium = value > 0 ? value : null;
+  renderCalcOut();
+});
+
+on('#calcKeep', 'click', () => {
+  const deal = dealOf();
+  if (!deal) { say('Escolha uma série e um prêmio antes de registrar', 4000); return; }
+  const trade = {
+    id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    ticker: ui.under,
+    series: deal.one.ticker,
+    side: ui.calc.side,
+    qty: deal.qty,
+    premium: deal.premium,
+    fees: deal.fees,
+    strike: deal.one.strike,
+    expiry: deal.one.expiry,
+    at: $('#calcAt').value || today(),
+    spot: deal.live,
+    /* Sent along so the watcher can price the series without re-implying it every minute. */
+    vol: deal.one.vol ?? null,
+    exit: null,
+  };
+  optionTrades = [...optionTrades, trade];
+  write(STORE.optionTrades, optionTrades);
+  ui.optView = 'book';
+  render();
+  say(`${deal.one.ticker} registrada`, 4000);
+  deskDo({ op: 'save', trade }).then(render);
+});
+
+/* An exit premium typed in closes the operation; emptying it opens it again. */
+on('#optBook', 'change', (event) => {
+  const id = event.target.dataset.exit;
+  if (!id) return;
+  const trade = optionTrades.find((one) => one.id === id);
+  if (!trade) return;
+  const value = Number(event.target.value);
+  trade.exit = event.target.value.trim() !== '' && value >= 0 ? value : null;
+  write(STORE.optionTrades, optionTrades);
+  render();
+  deskDo({ op: 'save', trade }).then(render);
+});
+
+on('#optBook', 'click', (event) => {
+  const id = event.target.dataset.drop;
+  if (!id) return;
+  optionTrades = optionTrades.filter((one) => one.id !== id);
+  write(STORE.optionTrades, optionTrades);
+  render();
+  deskDo({ op: 'drop', id }).then(render);
+});
+
+on('#optViews', 'click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  ui.optView = button.dataset.optview;
+  render();
+  /* Entering the book asks for a price straight away rather than waiting out a tick. */
+  if (ui.optView === 'book') refreshLive();
+});
+
+on('#alertOn', 'change', (event) => {
+  alerts.on = event.target.checked;
+  write(STORE.optionAlerts, alerts);
+  deskDo({ op: 'alerts', ...alerts })
+    .then(() => { paintAlertBar(); paintDots(); });
+  say(alerts.on ? 'Vigia ligado' : 'Vigia desligado', 3000);
+});
+
+/* Typed in, so they are read on change: a repaint mid-keystroke would eat the digits. */
+on('#alertAt', 'change', (event) => {
+  const share = Number(event.target.value) / 100;
+  alerts.trigger = share > 0 ? share : ALERT_DEFAULTS.trigger;
+  write(STORE.optionAlerts, alerts);
+  deskDo({ op: 'alerts', ...alerts })
+    .then(() => { paintAlertBar(); paintDots(); });
+});
+
+on('#alertCeil', 'change', (event) => {
+  const size = Math.abs(Number(event.target.value));
+  alerts.ceiling = size > 0 && size < 1 ? size : ALERT_DEFAULTS.ceiling;
+  write(STORE.optionAlerts, alerts);
+  deskDo({ op: 'alerts', ...alerts })
+    .then(() => { paintAlertBar(); paintDots(); });
+});
+
+/* A tab in the background is not being read, and a poll it cannot show is wasted. */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(liveTimer);
+  else if (ui.optView === 'book') refreshLive();
+});
+
+on('#bands', 'click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  ui.band = button.dataset.band;
+  render();
+});
+
+on('#liquid', 'change', (event) => { ui.liquid = event.target.checked; render(); });
+on('#optSort', 'change', (event) => { ui.optSort = event.target.value; render(); });
 
 /* Only what the current screen shows is fetched: the crypto ledger has no use for a
    fund filing, and the statements have none for a spot price. */
 function priceAll(force) {
-  return PAGE === 'crypto'
-    ? loadCoins(force)
-    : Promise.all([loadQuotes(force), loadFunds(), loadStocks()]);
+  if (PAGE === 'crypto') return loadCoins(force);
+  if (PAGE === 'options') {
+    return Promise.all([loadQuotes(force, chainTickers()), loadOptions(force),
+      loadStocks(chainTickers()), loadIvRank(force)])
+      /* The ledger comes down first: what is open decides what has to be priced. */
+      .then(loadDesk)
+      .then(() => Promise.all([loadLive(openTickers()), loadMarks(openSeries())]))
+      .then(render);
+  }
+  return Promise.all([loadQuotes(force), loadFunds(), loadStocks()]);
 }
 
 render();
-priceAll();
-if (PAGE !== 'crypto') Promise.all([loadSold(), loadTypes()]).then(render);
-ingestFolder().then(() => priceAll());
+priceAll().then(paintDots);
+/* The watcher is the server's, so its light is worth showing on every screen. */
+if (PAGE !== 'options') readDesk().then(paintDots);
+if (PAGE === 'report') Promise.all([loadSold(), loadTypes()]).then(render);
+if (PAGE !== 'options') ingestFolder().then(() => priceAll());

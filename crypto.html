@@ -3,71 +3,100 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0e1116">
+<meta name="theme-color" content="#070911">
 <title>Proventos · Cripto</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650&display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body data-page="crypto">
-<header class="bar">
-  <div class="bar__id">
-    <span class="bar__title">Proventos</span>
-    <nav class="tabs" aria-label="Seções">
-      <a href="index.html">Extratos</a>
-      <a href="crypto.html" aria-current="page">Cripto</a>
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="index.html">
+      <img class="brand-mark" src="logo.svg" alt="" width="34" height="34">
+      <span class="brand-text"><strong>Proventos</strong><span>mesa</span></span>
+    </a>
+
+    <nav class="nav" aria-label="Seções">
+      <a class="nav-item" href="index.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3h7a1 1 0 0 1 1 1v12zM7 7h2v2H7zm0 4h2v2H7zm0 4h2v2H7zm8-4h2v2h-2zm0 4h2v2h-2z"/></svg>
+        <span>FII</span>
+      </a>
+      <a class="nav-item" href="crypto.html" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 21.4 12 12 22.2 2.6 12z"/></svg>
+        <span>Cripto</span>
+      </a>
+      <a class="nav-item" href="options.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4 3.5 9H6v11h2V9h2.5zm10 16-3.5-5H16V4h2v11h2.5z"/></svg>
+        <span>Opções</span>
+      </a>
     </nav>
-    <span class="bar__meta" id="period"></span>
-  </div>
-  <div class="bar__tools">
-    <span class="hint" id="status" role="status" aria-live="polite"></span>
-    <button type="button" class="button button--ghost" id="refresh">Cotações</button>
-    <label class="button">
-      <input type="file" id="file" accept="application/pdf" multiple>
-      Adicionar relatório
-    </label>
-    <button type="button" class="button button--ghost" id="reset">Limpar</button>
-  </div>
-</header>
 
-<main class="page">
-  <section class="blank" id="blank" hidden>
-    <h1>Nenhuma ordem carregada</h1>
-    <p>
-      Coloque o relatório de ordens spot da corretora em <code>pdfs/</code> — em subpastas
-      por origem, se preferir — e recarregue a página, ou arraste os arquivos para cá. A
-      leitura acontece no navegador. Extrato de proventos é reconhecido pelo conteúdo e
-      aparece em <a href="index.html">Extratos</a>.
-    </p>
-  </section>
-
-  <section id="report" hidden>
-    <div class="controls">
-      <div class="segmented" id="views" role="group" aria-label="Visão">
-        <button type="button" data-view="positions" class="is-on">Posições</button>
-        <button type="button" data-view="orders">Ordens</button>
-      </div>
+    <div class="sidebar-foot">
+      <div class="status-line"><i class="dot" id="dotData"></i>Dados<b id="dotDataNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotWatch"></i>Vigia<b id="dotWatchNote"></b></div>
+      <div class="status-line"><i class="dot" id="dotFeed"></i>MT5<b id="dotFeedNote"></b></div>
     </div>
+  </aside>
 
-    <section class="crypto" id="crypto"></section>
+  <main class="content">
+    <header class="bar">
+      <div class="bar__id">
+        <span class="bar__title">Carteira spot</span>
+        <span class="bar__meta" id="period"></span>
+      </div>
+      <div class="bar__tools">
+        <span class="hint" id="status" role="status" aria-live="polite"></span>
+        <button type="button" class="button button--ghost" id="refresh">Cotações</button>
+        <label class="button">
+          <input type="file" id="file" accept="application/pdf" multiple>
+          Adicionar relatório
+        </label>
+        <button type="button" class="button button--ghost" id="reset">Limpar</button>
+      </div>
+    </header>
 
-    <footer class="foot">
+    <section class="blank" id="blank" hidden>
+      <h1>Nenhuma ordem carregada</h1>
       <p>
-        Cada posição é refeita por preço médio, na ordem em que as ordens executaram — não
-        na ordem em que foram criadas: compra soma quantidade e custo, venda realiza a
-        diferença contra o custo unitário e deixa o resto no lugar. Quem paga o par é moeda,
-        não posição, então o que foi comprado com reais entra como câmbio e não como
-        carteira: o aportado é medido pela cotação paga na moeda, o resto pela de hoje, e a
-        diferença aparece separada no resultado. Só ordem executada conta; cancelada
-        reservou e devolveu. Preço de agora vem da própria corretora, par por par, pelo
-        proxy em <code>serve.py</code>. Taxa de ordem, depósito, saque, conversão e
-        recompensa não constam do relatório, então o saldo em moeda não é reconstruído.
+        Coloque o relatório de ordens spot da corretora em <code>pdfs/</code> — em subpastas
+        por origem, se preferir — e recarregue a página, ou arraste os arquivos para cá. A
+        leitura acontece no navegador. Extrato de proventos é reconhecido pelo conteúdo e
+        aparece em <a href="index.html">FII</a>.
       </p>
-      <details>
-        <summary id="sources">Arquivos</summary>
-        <ul id="sourceList"></ul>
-      </details>
-    </footer>
-  </section>
-</main>
+    </section>
+
+    <section id="report" hidden>
+      <div class="controls">
+        <div class="segmented" id="views" role="group" aria-label="Visão">
+          <button type="button" data-view="positions" class="is-on">Posições</button>
+          <button type="button" data-view="orders">Ordens</button>
+        </div>
+      </div>
+
+      <section class="crypto" id="crypto"></section>
+
+      <footer class="foot">
+        <p>
+          Cada posição é refeita por preço médio, na ordem em que as ordens executaram — não
+          na ordem em que foram criadas: compra soma quantidade e custo, venda realiza a
+          diferença contra o custo unitário e deixa o resto no lugar. Quem paga o par é moeda,
+          não posição, então o que foi comprado com reais entra como câmbio e não como
+          carteira: o aportado é medido pela cotação paga na moeda, o resto pela de hoje, e a
+          diferença aparece separada no resultado. Só ordem executada conta; cancelada
+          reservou e devolveu. Preço de agora vem da própria corretora, par por par, pelo
+          proxy em <code>serve.py</code>. Taxa de ordem, depósito, saque, conversão e
+          recompensa não constam do relatório, então o saldo em moeda não é reconstruído.
+        </p>
+        <details>
+          <summary id="sources">Arquivos</summary>
+          <ul id="sourceList"></ul>
+        </details>
+      </footer>
+    </section>
+  </main>
+</div>
 
 <div class="drop" id="drop" hidden><span>Solte os PDFs</span></div>
 
